@@ -1370,9 +1370,12 @@ class ClientSession(QObject):
             return
         stride = int(rgb.strides[0]) if rgb.ndim == 3 else width * 3
         self.stream_size = (width, height)
-        img = QImage(rgb.data, width, height, stride, QImage.Format_RGB888).copy()
+        # QImage 不拥有 NumPy 缓冲；把 rgb 挂在 QImage 上保活，省掉每帧 6MB 的
+        # 深拷贝。解码器返回的是新数组，不会被下一帧复用。
+        img = QImage(rgb.data, width, height, stride, QImage.Format_RGB888)
         if img.isNull():
             return
+        img._wd_rgb = rgb
         if self.canvas is None or (self.canvas.width(), self.canvas.height()) != (width, height):
             with self.canvas_lock:
                 self.canvas = QImage(width, height, QImage.Format_RGB888)

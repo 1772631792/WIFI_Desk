@@ -254,6 +254,14 @@ class ScreenCapture:
         self._last = None
         self._first = True
 
+    def _store_prev(self, cur: np.ndarray):
+        """复用上一帧缓冲区，避免每帧分配/释放 6MB 图像。"""
+        if (self.prev is None or self.prev.shape != cur.shape
+                or self.prev.dtype != cur.dtype):
+            self.prev = cur.copy()
+        else:
+            np.copyto(self.prev, cur)
+
     def diff(self, cur: np.ndarray):
         """按行带找变化区域，返回合并后的矩形列表。
 
@@ -287,7 +295,7 @@ class ScreenCapture:
                 width = int(end - start + 1)
                 changed.append((int(start), y, width, y2))
                 area += width * y2
-        self.prev = cur.copy()
+        self._store_prev(cur)
         return changed, (area / float(h * w) if h and w else 0.0)
 
     def snapshot(self, cur: np.ndarray):
@@ -295,7 +303,7 @@ class ScreenCapture:
         h, w = cur.shape[:2]
         band = max(64, min(256, int(self.params["tile"]) * 4))
         tiles = [(0, y, w, min(band, h - y)) for y in range(0, h, band)]
-        self.prev = cur.copy()
+        self._store_prev(cur)
         return tiles
 
     def pack_tiles(self, cur: np.ndarray, tiles, level: int = None):

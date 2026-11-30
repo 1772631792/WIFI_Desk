@@ -21,6 +21,7 @@ from .wd_session import ClientSession, ServerSession
 QUALITY_PRESETS = ["auto", "office", "sharp", "clarity", "qhd60", "pixel", "latency", "power"]
 QUALITY_LABELS = ["自动", "清晰办公", "超清", "清晰优先", "2K 60", "无损文字", "流畅 60", "节能"]
 ZOOM_INDEX = {"fit": 0, "width": 1, "one": 2}
+TOOLBAR_HEIGHT = 52
 
 
 def network_status() -> str:
@@ -75,14 +76,16 @@ class DeviceRow(QWidget):
         layout.setContentsMargins(16, 10, 14, 10)
         layout.setSpacing(14)
 
-        icon = QLabel("▣")
-        icon.setStyleSheet("font-size:26px; color:#67A9FF;")
-        icon.setFixedWidth(28)
-        layout.addWidget(icon)
+        name_text = self.device.get("name", "未知设备")
+        avatar = QLabel((name_text.strip()[:1] or "?").upper())
+        avatar.setObjectName("avatar")
+        avatar.setAlignment(Qt.AlignCenter)
+        avatar.setFixedSize(36, 36)
+        layout.addWidget(avatar)
 
         info = QVBoxLayout()
         info.setSpacing(3)
-        name = QLabel(self.device.get("name", "未知设备"))
+        name = QLabel(name_text)
         name.setStyleSheet("font-weight:600; font-size:16px;")
         sub = QLabel(f"{self.device.get('ip', '')}:{self.device.get('port', '')}")
         sub.setObjectName("subtext")
@@ -90,15 +93,13 @@ class DeviceRow(QWidget):
         info.addWidget(sub)
         layout.addLayout(info, 1)
 
-        color = "#55C99B" if paired else "#E8B86B"
-        bg = "rgba(85,201,155,0.12)" if paired else "rgba(232,184,107,0.12)"
         state = QLabel("已配对" if paired else "未配对")
-        state.setStyleSheet(
-            f"color:{color}; background:{bg}; border-radius:10px; padding:3px 10px; font-size:14px;"
-        )
+        state.setObjectName("pillSuccess" if paired else "pillWarn")
+        state.setAlignment(Qt.AlignCenter)
         layout.addWidget(state)
 
-        self.button = QPushButton("连接桌面 →" if paired else "配对连接 →")
+        self._idle_text = "连接桌面 →" if paired else "配对连接 →"
+        self.button = QPushButton(self._idle_text)
         self.button.setObjectName("primary")
         self.button.setFixedWidth(112)
         self.button.setEnabled(can_control)
@@ -107,7 +108,7 @@ class DeviceRow(QWidget):
 
     def set_connecting(self, connecting: bool):
         self.button.setEnabled(not connecting)
-        self.button.setText("连接中…" if connecting else self.button.text())
+        self.button.setText("连接中…" if connecting else self._idle_text)
 
 
 class PairDialog(QDialog):
@@ -272,17 +273,25 @@ except Exception:  # pragma: no cover
     np = None
 
 
-def _display_pixmap(img: QImage, logical: QSize, dpr: float, sharpen: bool = True) -> QPixmap:
+def _display_pixmap(img: QImage, logical: QSize, dpr: float,
+                    sharpen: bool = True, fast: bool = False) -> QPixmap:
     """把解码帧缩放到显示尺寸。
 
     远程画面被缩小显示时，H.264 解码本身偏软，再叠一次双线性重采样，
     小字边缘就被抹平了——看起来就是"糊"。这里改成面积平均缩放（保留更多
     高频细节）并补一档轻度锐化，同样的带宽下文字会干净不少。
+
+    fast=True 用于 60 FPS/高负载：改用双线性缩放并跳过锐化，把 UI 线程的
+    时间留给输入和重绘。30 FPS 仍走面积缩放 + 锐化。
     """
     if logical.width() <= 0 or logical.height() <= 0:
         return QPixmap.fromImage(img)
     target = QSize(max(1, int(round(logical.width() * dpr))),
                    max(1, int(round(logical.height() * dpr))))
+    if target.width() == img.width() and target.height() == img.height():
+        pix = QPixmap.fromImage(img)
+        pix.setDevicePixelRatio(dpr)
+        return pix
     shrink = target.width() < img.width() - 2 or target.height() < img.height() - 2
     pix = None
     if shrink and cv2 is not None and np is not None and img.format() == QImage.Format_RGB888:
@@ -290,12 +299,13 @@ def _display_pixmap(img: QImage, logical: QSize, dpr: float, sharpen: bool = Tru
             rows = np.frombuffer(img.constBits(), dtype=np.uint8).reshape(
                 img.height(), img.bytesPerLine())
             src = rows[:, : img.width() * 3].reshape(img.height(), img.width(), 3)
-            small = cv2.resize(src, (target.width(), target.height()),
-                               interpolation=cv2.INTER_AREA)
-            amount = min(0.5, 0.15 + 0.5 * (1.0 - target.width() / max(1, img.width())))
-            if sharpen and amount > 0.05:
-                blur = cv2.GaussianBlur(small, (0, 0), 0.8)
-                small = cv2.addWeighted(small, 1.0 + amount, blur, -amount, 0)
+            interp = cv2.INTER_LINEAR if fast else cv2.INTER_AREA
+            small = cv2.resize(src, (target.width(), target.height()), interpolation=interp)
+            if sharpen and not fast:
+                amount = min(0.5, 0.15 + 0.5 * (1.0 - target.width() / max(1, img.width())))
+                if amount > 0.05:
+                    blur = cv2.GaussianBlur(small, (0, 0), 0.8)
+                    small = cv2.addWeighted(small, 1.0 + amount, blur, -amount, 0)
             view = QImage(small.data, target.width(), target.height(),
                           target.width() * 3, QImage.Format_RGB888)
             pix = QPixmap.fromImage(view)
@@ -303,10 +313,19 @@ def _display_pixmap(img: QImage, logical: QSize, dpr: float, sharpen: bool = Tru
             pix = None
     if pix is None:
         pix = QPixmap.fromImage(
-            img.scaled(target, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+            img.scaled(target, Qt.IgnoreAspectRatio,
+                       Qt.FastTransformation if fast else Qt.SmoothTransformation))
     # 标明物理像素比，避免系统再做一次放大（高 DPI 下这是最常见的发糊原因）。
     pix.setDevicePixelRatio(dpr)
     return pix
+
+
+def _separator() -> QFrame:
+    line = QFrame()
+    line.setObjectName("vSeparator")
+    line.setFixedWidth(1)
+    line.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+    return line
 
 
 class RemoteView(QLabel):
@@ -314,7 +333,11 @@ class RemoteView(QLabel):
         super().__init__()
         self.owner = owner
         self.setAlignment(Qt.AlignCenter)
-        self.setStyleSheet("background:#000000;")
+        self.setStyleSheet("background:#05070A;")
+        self.setAutoFillBackground(False)
+        # 画面每帧覆盖整个 view，不需要 Qt 先擦背景，能省一次全尺寸填充。
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         # 指到画面里就藏掉本地箭头：远端画面里已经画了它自己的指针，
@@ -381,7 +404,7 @@ class RemoteWindow(QWidget):
         self.reconnect_timer.setSingleShot(True)
         self.reconnect_timer.timeout.connect(self._try_reconnect)
         self.setWindowTitle(f"WiFiDesk · {device.get('name', '远程桌面')}")
-        self.setMinimumSize(640, 420)
+        self.setMinimumSize(980, 560)
         self.setAcceptDrops(True)
         try:
             remote_w = max(320, min(7680, int(info.get("w", 1280))))
@@ -393,7 +416,7 @@ class RemoteWindow(QWidget):
         avail = screen.availableGeometry() if screen else None
         # 窗口尽量开满可用区域：缩放比例越接近 1:1，远处画面就越清楚。
         # 以前固定封顶 1600x1000，1080p 被控端只能缩到 0.8 左右，文字明显发虚。
-        toolbar_h, frame_h = 48, 32
+        toolbar_h, frame_h = TOOLBAR_HEIGHT, 32
         if avail is not None:
             max_w = max(640, avail.width() - 8)
             max_h = max(420, avail.height() - frame_h - 4)
@@ -405,7 +428,7 @@ class RemoteWindow(QWidget):
             self.zoom = "one"
         # 窗口模式默认"适应窗口"：必须整屏可见（含远端任务栏）。
         # "适应宽度"会让纵向被截掉，只保留为手动选项。
-        win_w = max(900, int(round(remote_w * min(1.0, factor))) + 2)
+        win_w = max(980, int(round(remote_w * min(1.0, factor))) + 2)
         win_h = max(600, int(round(remote_h * factor)) + toolbar_h)
         self.resize(win_w, win_h)
         self._build()
@@ -435,15 +458,19 @@ class RemoteWindow(QWidget):
         root.setSpacing(0)
         self.toolbar = QWidget()
         self.toolbar.setObjectName("toolbar")
-        self.toolbar.setFixedHeight(48)
+        self.toolbar.setFixedHeight(TOOLBAR_HEIGHT)
         bar = QHBoxLayout(self.toolbar)
-        bar.setContentsMargins(12, 6, 12, 6)
+        bar.setContentsMargins(14, 7, 14, 7)
         bar.setSpacing(8)
-        bar.addWidget(QLabel(self.device.get("name", "远程桌面")))
-        self.mode_label = QLabel("模式：等待首帧")
-        self.mode_label.setObjectName("subtext")
+        title = QLabel(self.device.get("name", "远程桌面"))
+        title.setObjectName("sessionTitle")
+        bar.addWidget(title)
+        self.mode_label = QLabel("等待首帧")
+        self.mode_label.setObjectName("pill")
         bar.addWidget(self.mode_label)
+        bar.addWidget(_separator())
         bar.addStretch(1)
+
         self.quality_combo = QComboBox()
         self.quality_combo.addItems(QUALITY_LABELS)
         preset_index = QUALITY_PRESETS.index(self.client.quality) if self.client.quality in QUALITY_PRESETS else 0
@@ -453,32 +480,47 @@ class RemoteWindow(QWidget):
         self.zoom_combo = QComboBox()
         self.zoom_combo.addItems(["适应窗口", "适应宽度", "1:1"])
         self.zoom_combo.currentIndexChanged.connect(self._on_zoom_changed)
+
+        tool_group = QFrame()
+        tool_group.setObjectName("toolGroup")
+        tools = QHBoxLayout(tool_group)
+        tools.setContentsMargins(8, 3, 8, 3)
+        tools.setSpacing(6)
         quality_label = QLabel("画质")
+        quality_label.setObjectName("subtext")
         zoom_label = QLabel("缩放")
+        zoom_label.setObjectName("subtext")
+        tools.addWidget(quality_label)
+        tools.addWidget(self.quality_combo)
+        tools.addWidget(zoom_label)
+        tools.addWidget(self.zoom_combo)
+        bar.addWidget(tool_group)
+        bar.addWidget(_separator())
+
         stats_btn = QPushButton("状态")
+        stats_btn.setObjectName("ghost")
         stats_btn.setCheckable(True)
         stats_btn.clicked.connect(self.toggle_stats)
         file_btn = QPushButton("发送文件")
+        file_btn.setObjectName("ghost")
         file_btn.setToolTip("也可以把文件直接拖进窗口")
         file_btn.clicked.connect(self.pick_files)
         self.transfer_label = QLabel("")
         self.transfer_label.setObjectName("subtext")
         self.transfer_label.hide()
         free_btn = QPushButton("释放键鼠")
+        free_btn.setObjectName("ghost")
         free_btn.clicked.connect(self.release_all)
         self.full_btn = QPushButton("全屏")
+        self.full_btn.setObjectName("ghost")
         self.full_btn.setToolTip("全屏后所有按键都发给远端；紧急释放键盘：Ctrl+Alt+Shift+Q")
         self.full_btn.clicked.connect(self.toggle_fullscreen)
         close_btn = QPushButton("断开")
         close_btn.setObjectName("danger")
         close_btn.clicked.connect(self.close)
-        for widget in (quality_label, self.quality_combo, zoom_label, self.zoom_combo,
-                       stats_btn, file_btn, self.transfer_label, free_btn):
+        for widget in (stats_btn, file_btn, self.transfer_label, free_btn,
+                       self.full_btn, close_btn):
             bar.addWidget(widget)
-        bar.addWidget(self.full_btn)
-        bar.addWidget(close_btn)
-        self.toolbar_extras = [quality_label, self.quality_combo, zoom_label, self.zoom_combo,
-                               stats_btn, file_btn, self.transfer_label, free_btn]
         self.toolbar_timer = QTimer(self)
         self.toolbar_timer.setSingleShot(True)
         self.toolbar_timer.timeout.connect(self._hide_fullscreen_toolbar)
@@ -488,14 +530,6 @@ class RemoteWindow(QWidget):
         # 全屏时只留一个会自动隐藏的小胶囊，不再用 48px 长条盖住远端画面顶部。
         self.mini_bar = QFrame(self)
         self.mini_bar.setObjectName("miniBar")
-        self.mini_bar.setStyleSheet(
-            "QFrame#miniBar { background: rgba(24,28,36,225); border: 1px solid #2B3442;"
-            " border-radius: 16px; }"
-            "QFrame#miniBar QLabel { color: #A5B1C2; font-size: 12px; }"
-            "QFrame#miniBar QPushButton { background: transparent; color: #EDF2F8;"
-            " border: none; padding: 3px 10px; border-radius: 10px; font-size: 13px; }"
-            "QFrame#miniBar QPushButton:hover { background: #2A3240; }"
-        )
         mini_row = QHBoxLayout(self.mini_bar)
         mini_row.setContentsMargins(12, 3, 6, 3)
         mini_row.setSpacing(4)
@@ -521,10 +555,8 @@ class RemoteWindow(QWidget):
         self.scroll.viewport().installEventFilter(self)
         root.addWidget(self.scroll, 1)
         self.status_overlay = QLabel("连接中断，正在重连…", self)
+        self.status_overlay.setObjectName("statusOverlay")
         self.status_overlay.setAlignment(Qt.AlignCenter)
-        self.status_overlay.setStyleSheet(
-            "background:rgba(10,12,16,200); color:#EDF2F8; border-radius:10px; padding:16px;"
-        )
         self.status_overlay.hide()
 
         self.stats_panel = QFrame()
@@ -546,8 +578,9 @@ class RemoteWindow(QWidget):
 
     def _schedule_view(self):
         # 用成员 QTimer 而不是 singleShot(callable)：窗口关闭后定时器随对象一起销毁，
-        # 不会回调到已释放的控件上。
-        self._view_timer.start()
+        # 不会回调到已释放的控件上。已排队时不再重启，合并同一轮事件循环里的多帧。
+        if not self._view_timer.isActive():
+            self._view_timer.start()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -573,7 +606,8 @@ class RemoteWindow(QWidget):
         if img is None or img.isNull():
             return
         self.canvas = img
-        self.update_view()
+        # 画面更新合并到下一轮事件循环：UI 忙时最多重绘一次，不堆积缩放任务。
+        self._schedule_view()
 
     def _on_zoom_changed(self, index: int):
         self.zoom = ("fit", "width", "one")[index]
@@ -619,8 +653,10 @@ class RemoteWindow(QWidget):
         now = time.perf_counter()
         interval = now - self._last_view_at
         self._last_view_at = now
-        # 60 FPS 档省掉锐化：画面在动时流畅比边缘更重要，也避免占满 UI 线程。
-        pix = _display_pixmap(self.canvas, logical, dpr, sharpen=interval > 0.022)
+        # 高刷/高负载时用线性缩放并跳过锐化：画面在动时流畅比边缘更重要，
+        # 也避免 OpenCV 的面积缩放和 GaussianBlur 占满 UI 线程。
+        fast = interval < 0.022
+        pix = _display_pixmap(self.canvas, logical, dpr, sharpen=not fast, fast=fast)
         self.view.setPixmap(pix)
         box = self.view.size()
         shown_w = pix.width() / dpr
@@ -869,7 +905,9 @@ class RemoteWindow(QWidget):
         if stream_w and remote_w and stream_w < remote_w:
             scale_txt = f"（画面 {stream_w}×{stream_h}）"
         self.mode_label.setText(
-            f"模式：{data.get('mode', '-')}{detail} · {data.get('fps', 0)} FPS · "
+            f"{data.get('mode', '-')}{detail} · {data.get('fps', 0)} FPS"
+        )
+        self.mode_label.setToolTip(
             f"{remote_w}×{remote_h}{scale_txt} · 延迟 {data.get('rtt', 0)} ms · "
             f"自适应 {qos_pct}%"
         )
@@ -942,6 +980,7 @@ class RemoteWindow(QWidget):
     def closeEvent(self, event):
         self.reconnect_timer.stop()
         self._key_timer.stop()
+        self._view_timer.stop()
         if self._grab is not None:
             self._grab.stop()
             self._grab = None
@@ -960,8 +999,8 @@ class MainWindow(QWidget):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowSystemMenuHint)
         self.setWindowOpacity(0.0)
         self._fade_anim = None
-        self.resize(820, 540)
-        self.setMinimumSize(720, 460)
+        self.resize(880, 600)
+        self.setMinimumSize(760, 500)
         self.devices = {}
         self.remote_windows = []
         self.client = None
@@ -975,8 +1014,8 @@ class MainWindow(QWidget):
 
     def _build(self):
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 12, 12, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(12)
         bar = DragBar(self)
         bar_layout = QHBoxLayout(bar)
         bar_layout.setContentsMargins(12, 0, 12, 0)
@@ -1011,19 +1050,22 @@ class MainWindow(QWidget):
         root.addWidget(bar)
 
         info = QFrame()
-        info.setObjectName("card")
+        info.setObjectName("heroCard")
         info_layout = QHBoxLayout(info)
-        info_layout.setContentsMargins(16, 12, 16, 12)
-        info_layout.setSpacing(14)
+        info_layout.setContentsMargins(18, 14, 18, 14)
+        info_layout.setSpacing(16)
         local = QVBoxLayout()
         local.setSpacing(4)
+        eyebrow = QLabel("本机 · 局域网直连")
+        eyebrow.setObjectName("eyebrow")
+        local.addWidget(eyebrow)
         name_row = QHBoxLayout()
         dot = QLabel("●")
         dot.setObjectName("statusOk")
         dot.setStyleSheet("font-size:12px;")
         name_row.addWidget(dot)
         name_label = QLabel(self.config.device_name)
-        name_label.setStyleSheet("font-weight:600; font-size:16px;")
+        name_label.setStyleSheet("font-weight:600; font-size:17px;")
         name_row.addWidget(name_label)
         name_row.addStretch(1)
         local.addLayout(name_row)
@@ -1045,14 +1087,15 @@ class MainWindow(QWidget):
         root.addWidget(info)
 
         head = QHBoxLayout()
-        title = QLabel("附近的设备")
+        title = QLabel("附近设备")
         title.setObjectName("sectionTitle")
         head.addWidget(title)
         self.count_label = QLabel("0 台在线")
-        self.count_label.setObjectName("subtext")
+        self.count_label.setObjectName("pill")
         head.addWidget(self.count_label)
         head.addStretch(1)
         refresh = QPushButton("刷新")
+        refresh.setObjectName("ghost")
         refresh.clicked.connect(self.discovery.probe_now)
         head.addWidget(refresh)
         root.addLayout(head)
@@ -1069,6 +1112,7 @@ class MainWindow(QWidget):
 
         foot = QHBoxLayout()
         diag = QPushButton("网络诊断")
+        diag.setObjectName("ghost")
         diag.setCheckable(True)
         diag.toggled.connect(self.toggle_diagnostics)
         foot.addWidget(diag)
@@ -1077,6 +1121,7 @@ class MainWindow(QWidget):
         self.diag_text = QTextEdit()
         self.diag_text.setReadOnly(True)
         self.diag_text.setFixedHeight(110)
+        self.diag_text.document().setMaximumBlockCount(600)
         self.diag_text.hide()
         root.addWidget(self.diag_text)
 
@@ -1112,6 +1157,9 @@ class MainWindow(QWidget):
             item = self.list_layout.takeAt(0)
             widget = item.widget()
             if widget:
+                # deleteLater 要等事件循环，先移出布局/隐藏，避免旧空状态残留一帧。
+                widget.hide()
+                widget.setParent(None)
                 widget.deleteLater()
         known = self.config.get("known_devices", {})
         devices = sorted(self.devices.values(),
@@ -1125,10 +1173,17 @@ class MainWindow(QWidget):
             self.list_layout.insertWidget(self.list_layout.count() - 1, row)
         self.count_label.setText(f"{len(devices)} 台在线")
         if not devices:
-            empty = QWidget()
+            empty = QFrame()
+            empty.setObjectName("emptyState")
+            empty.setMaximumWidth(560)
+            empty.setMinimumHeight(150)
             empty_layout = QVBoxLayout(empty)
+            empty_layout.setContentsMargins(26, 22, 26, 22)
             empty_layout.setAlignment(Qt.AlignCenter)
             empty_layout.setSpacing(8)
+            icon = QLabel("◎")
+            icon.setObjectName("emptyIcon")
+            icon.setAlignment(Qt.AlignCenter)
             title = QLabel("附近还没有设备")
             title.setStyleSheet("font-size:17px; font-weight:600;")
             title.setAlignment(Qt.AlignCenter)
@@ -1136,9 +1191,16 @@ class MainWindow(QWidget):
             hint.setObjectName("hint")
             hint.setAlignment(Qt.AlignCenter)
             hint.setWordWrap(True)
+            empty_layout.addWidget(icon)
             empty_layout.addWidget(title)
             empty_layout.addWidget(hint)
-            self.list_layout.insertWidget(0, empty)
+            empty_row = QWidget()
+            row_layout = QHBoxLayout(empty_row)
+            row_layout.setContentsMargins(0, 8, 0, 8)
+            row_layout.addStretch(1)
+            row_layout.addWidget(empty)
+            row_layout.addStretch(1)
+            self.list_layout.insertWidget(0, empty_row)
 
     def on_connect(self, device, window=None, resume_token=None):
         if self.client:
@@ -1194,13 +1256,15 @@ class MainWindow(QWidget):
 
     def on_session_started(self, info):
         self.state_label.setText(f"●  正在被 {info.get('name')} 控制")
-        self.state_label.setStyleSheet("color:#F27682;")
+        self.state_label.setObjectName("statusDanger")
+        self.state_label.style().polish(self.state_label)
         suffix = "（安全重连）" if info.get("resumed") else ""
         self.append_log(f"已授权 {info.get('name')} @ {info.get('ip')}，短码 {info.get('code')}{suffix}")
 
     def on_session_ended(self, reason):
         self.state_label.setText("未允许远控 · 仅可连接其他设备")
-        self.state_label.setStyleSheet("")
+        self.state_label.setObjectName("subtext")
+        self.state_label.style().polish(self.state_label)
         self.append_log(reason)
 
     def on_server_stats(self, data):
