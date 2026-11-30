@@ -22,6 +22,7 @@ DEFAULTS = {
     "codec": "auto",
     "encoder": "",          # 上次实测选中的编码器，重连时直接用，省掉 2 秒选型
     "known_devices": {},
+    "p2p_devices": [],      # 手动/服务器打洞后保存的公网端点
 }
 
 

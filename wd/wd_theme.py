@@ -142,7 +142,7 @@ def qss(theme: str) -> str:
         font-size: 34px;
         font-weight: 400;
     }}
-    QLabel#pill, QLabel#pillSuccess, QLabel#pillWarn {{
+    QLabel#pill, QLabel#pillSuccess, QLabel#pillWarn, QLabel#pillNeutral {{
         border-radius: 9px;
         padding: 3px 9px;
         font-size: 12px;
@@ -159,6 +159,10 @@ def qss(theme: str) -> str:
     QLabel#pillWarn {{
         background: {t['warning_soft']};
         color: {t['warning']};
+    }}
+    QLabel#pillNeutral {{
+        background: {t['elevated']};
+        color: {t['subtext']};
     }}
     QLabel#statusOk {{ color: {t['success']}; }}
     QLabel#statusWarn {{ color: {t['warning']}; }}

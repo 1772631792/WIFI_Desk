@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import wd_theme
-from .wd_discovery import DiscoveryWorker, primary_ip, run_quiet
+from .wd_discovery import DiscoveryWorker, primary_ip, run_quiet, is_lan_ip
 from .wd_input import qt_key_to_vk
 from .wd_session import ClientSession, ServerSession
 
@@ -22,6 +22,43 @@ QUALITY_PRESETS = ["auto", "office", "sharp", "clarity", "qhd60", "pixel", "late
 QUALITY_LABELS = ["自动", "清晰办公", "超清", "清晰优先", "2K 60", "无损文字", "流畅 60", "节能"]
 ZOOM_INDEX = {"fit": 0, "width": 1, "one": 2}
 TOOLBAR_HEIGHT = 52
+DEFAULT_SERVICE_PORT = 47382
+
+
+def parse_endpoint(value: str, default_port: int = DEFAULT_SERVICE_PORT):
+    """解析 host:port / [IPv6]:port；只给 host 时使用默认服务端口。"""
+    text = str(value).strip()
+    if not text:
+        raise ValueError("请填写 P2P 地址")
+    host, port = text, int(default_port)
+    if text.startswith("["):
+        end = text.find("]")
+        if end < 0:
+            raise ValueError("IPv6 地址缺少右括号")
+        host = text[1:end]
+        rest = text[end + 1:]
+        if rest:
+            if not rest.startswith(":"):
+                raise ValueError("端口格式不正确")
+            port = int(rest[1:])
+    elif text.count(":") == 1:
+        head, tail = text.rsplit(":", 1)
+        if not tail.isdigit():
+            raise ValueError("端口格式不正确")
+        host, port = head, int(tail)
+    if not host or any(ch.isspace() for ch in host):
+        raise ValueError("主机地址不能为空或包含空格")
+    if not 1 <= port <= 65535:
+        raise ValueError("端口必须在 1–65535 之间")
+    return host, port
+
+
+def normalize_fingerprint(value: str) -> str:
+    fp = "".join(ch for ch in str(value).lower() if ch in "0123456789abcdef")
+    if fp and len(fp) != 64:
+        raise ValueError("指纹应为 64 位十六进制；不知道可以留空")
+    return fp
+
 
 
 def network_status() -> str:
@@ -98,6 +135,12 @@ class DeviceRow(QWidget):
         state.setAlignment(Qt.AlignCenter)
         layout.addWidget(state)
 
+        p2p = bool(self.device.get("p2p"))
+        scope = QLabel("P2P" if p2p else "局域网")
+        scope.setObjectName("pill" if p2p else "pillNeutral")
+        scope.setAlignment(Qt.AlignCenter)
+        layout.addWidget(scope)
+
         self._idle_text = "连接桌面 →" if paired else "配对连接 →"
         self.button = QPushButton(self._idle_text)
         self.button.setObjectName("primary")
@@ -109,6 +152,73 @@ class DeviceRow(QWidget):
     def set_connecting(self, connecting: bool):
         self.button.setEnabled(not connecting)
         self.button.setText("连接中…" if connecting else self._idle_text)
+
+
+class P2PDialog(QDialog):
+    """添加服务器打洞后的公网端点；不绑定具体服务器协议。"""
+
+    def __init__(self, default_port: int = DEFAULT_SERVICE_PORT, parent=None):
+        super().__init__(parent)
+        self.result_data = None
+        self.default_port = int(default_port)
+        self.setWindowTitle("添加 P2P 设备")
+        self.setModal(True)
+        self.setFixedWidth(480)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(8)
+        title = QLabel("P2P / 公网直连")
+        title.setStyleSheet("font-size:18px; font-weight:600;")
+        layout.addWidget(title)
+        hint = QLabel(
+            "填写打洞服务器给出的对端公网地址。只知道地址也可以先连接，"
+            "首次握手会自动记录服务端指纹；下次会严格校验。"
+        )
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        layout.addWidget(QLabel("设备名称（可留空）"))
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("例如：家里电脑")
+        layout.addWidget(self.name_edit)
+
+        layout.addWidget(QLabel("对端地址"))
+        self.endpoint_edit = QLineEdit()
+        self.endpoint_edit.setPlaceholderText("1.2.3.4:47382 或 example.com:47382")
+        layout.addWidget(self.endpoint_edit)
+
+        layout.addWidget(QLabel("服务端指纹（可留空）"))
+        self.fp_edit = QLineEdit()
+        self.fp_edit.setPlaceholderText("64 位十六进制；首次连接会自动记录")
+        self.fp_edit.setMaxLength(96)
+        layout.addWidget(self.fp_edit)
+
+        self.error_label = QLabel("")
+        self.error_label.setObjectName("statusDanger")
+        self.error_label.setWordWrap(True)
+        self.error_label.hide()
+        layout.addWidget(self.error_label)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("保存并连接")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.endpoint_edit.setFocus()
+
+    def accept(self):
+        try:
+            host, port = parse_endpoint(self.endpoint_edit.text(), self.default_port)
+            fp = normalize_fingerprint(self.fp_edit.text())
+        except (TypeError, ValueError) as exc:
+            self.error_label.setText(str(exc))
+            self.error_label.show()
+            return
+        name = self.name_edit.text().strip() or host
+        self.result_data = {"name": name, "host": host, "port": port, "fp": fp}
+        super().accept()
 
 
 class PairDialog(QDialog):
@@ -465,6 +575,10 @@ class RemoteWindow(QWidget):
         title = QLabel(self.device.get("name", "远程桌面"))
         title.setObjectName("sessionTitle")
         bar.addWidget(title)
+        is_p2p = bool(self.device.get("p2p"))
+        scope = QLabel("P2P" if is_p2p else "局域网")
+        scope.setObjectName("pill" if is_p2p else "pillNeutral")
+        bar.addWidget(scope)
         self.mode_label = QLabel("等待首帧")
         self.mode_label.setObjectName("pill")
         bar.addWidget(self.mode_label)
@@ -1005,6 +1119,7 @@ class MainWindow(QWidget):
         self.remote_windows = []
         self.client = None
         self.connecting_id = None
+        self._load_p2p_devices()
         self.discovery = DiscoveryWorker(config)
         self.server = ServerSession(config)
         self._build()
@@ -1094,6 +1209,11 @@ class MainWindow(QWidget):
         self.count_label.setObjectName("pill")
         head.addWidget(self.count_label)
         head.addStretch(1)
+        add_p2p = QPushButton("添加 P2P")
+        add_p2p.setObjectName("ghost")
+        add_p2p.setToolTip("服务器打洞后，添加对端公网地址")
+        add_p2p.clicked.connect(self.add_p2p_device)
+        head.addWidget(add_p2p)
         refresh = QPushButton("刷新")
         refresh.setObjectName("ghost")
         refresh.clicked.connect(self.discovery.probe_now)
@@ -1125,6 +1245,69 @@ class MainWindow(QWidget):
         self.diag_text.hide()
         root.addWidget(self.diag_text)
 
+    def _load_p2p_devices(self):
+        items = self.config.get("p2p_devices", [])
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                host = str(item.get("host", "")).strip()
+                port = int(item.get("port", DEFAULT_SERVICE_PORT))
+                if not host or not 1 <= port <= 65535:
+                    continue
+                fp = normalize_fingerprint(str(item.get("fp", "") or ""))
+            except (TypeError, ValueError):
+                continue
+            device_id = str(item.get("id") or f"p2p:{host.lower()}:{port}")
+            self.devices[device_id] = {
+                "id": device_id,
+                "name": str(item.get("name") or host),
+                "ip": host,
+                "port": port,
+                "fp": fp,
+                "p2p": not is_lan_ip(host),
+                "manual": True,
+                "seen": time.monotonic(),
+            }
+
+    def _save_p2p_devices(self):
+        items = []
+        for device in self.devices.values():
+            if device.get("manual"):
+                items.append({
+                    "id": device.get("id", ""),
+                    "name": device.get("name", ""),
+                    "host": device.get("ip", ""),
+                    "port": int(device.get("port", 0) or 0),
+                    "fp": device.get("fp", ""),
+                })
+        self.config.set("p2p_devices", items)
+
+    def add_p2p_device(self):
+        dialog = P2PDialog(int(self.config.get("service_port", DEFAULT_SERVICE_PORT)), self)
+        if dialog.exec() != QDialog.Accepted or not dialog.result_data:
+            return
+        data = dialog.result_data
+        host, port = data["host"], data["port"]
+        device_id = f"p2p:{host.lower()}:{port}"
+        device = {
+            "id": device_id,
+            "name": data["name"],
+            "ip": host,
+            "port": port,
+            "fp": data["fp"],
+            "p2p": not is_lan_ip(host),
+            "manual": True,
+            "seen": time.monotonic(),
+        }
+        self.devices[device_id] = device
+        self._save_p2p_devices()
+        self.refresh_devices()
+        self.append_log(f"已添加 P2P 设备 {device['name']} @ {host}:{port}")
+        self.on_connect(device)
+
     def _wire(self):
         role_map = {"controller": 0, "controlled": 1, "both": 2}
         self.role_combo.setCurrentIndex(role_map.get(self.config.role, 0))
@@ -1145,6 +1328,8 @@ class MainWindow(QWidget):
         self.diag_text.append(str(text))
 
     def on_device_found(self, device):
+        device = dict(device)
+        device["p2p"] = bool(device.get("p2p")) or not is_lan_ip(str(device.get("ip", "")))
         self.devices[device["id"]] = device
         self.refresh_devices()
 
@@ -1166,7 +1351,9 @@ class MainWindow(QWidget):
                          key=lambda d: (d["id"] not in known, d.get("name", "").lower()))
         can_control = self.config.may_control()
         for device in devices:
-            row = DeviceRow(device, device["id"] in known, can_control)
+            paired = (bool(device.get("fp")) if (device.get("p2p") or device.get("manual"))
+                      else device["id"] in known)
+            row = DeviceRow(device, paired, can_control)
             if self.connecting_id == device["id"]:
                 row.set_connecting(True)
             row.connect_requested.connect(self.on_connect)
@@ -1187,7 +1374,7 @@ class MainWindow(QWidget):
             title = QLabel("附近还没有设备")
             title.setStyleSheet("font-size:17px; font-weight:600;")
             title.setAlignment(Qt.AlignCenter)
-            hint = QLabel("请确认两端在同一局域网，被控端已打开“允许连接”。\n如使用防火墙，请放行 UDP 47381。")
+            hint = QLabel("请确认两端在同一局域网，被控端已打开“允许连接”。\n如使用防火墙，请放行 UDP 47381；服务器打洞后点右上角“添加 P2P”。")
             hint.setObjectName("hint")
             hint.setAlignment(Qt.AlignCenter)
             hint.setWordWrap(True)
@@ -1218,6 +1405,8 @@ class MainWindow(QWidget):
         if window:
             window.bind_client(client)
         client.start()
+        if (device.get("p2p") or device.get("manual")) and not device.get("fp"):
+            self.append_log("P2P 首次连接：握手成功后会自动记录服务端指纹")
         self.append_log(f"正在连接 {device.get('name')} …")
         self.refresh_devices()
 
@@ -1225,6 +1414,13 @@ class MainWindow(QWidget):
         if self.sender() is not self.client:
             return
         self.connecting_id = None
+        device = self.client.device
+        if (device.get("p2p") or device.get("manual")) and info.get("fp"):
+            saved = self.devices.get(device.get("id", ""))
+            if saved is not None and not saved.get("fp"):
+                saved["fp"] = str(info["fp"])
+                self._save_p2p_devices()
+                self.append_log(f"已记录 P2P 服务端指纹 {str(info['fp'])[:12]}…")
         self.refresh_devices()
         if any(w.client is self.client and w.isVisible() for w in self.remote_windows):
             return
@@ -1255,7 +1451,8 @@ class MainWindow(QWidget):
         self.server.resolve_auth(info["token"], result == QDialog.Accepted, dialog.auto_trusted)
 
     def on_session_started(self, info):
-        self.state_label.setText(f"●  正在被 {info.get('name')} 控制")
+        scope = "P2P · " if info.get("p2p") else ""
+        self.state_label.setText(f"●  {scope}正在被 {info.get('name')} 控制")
         self.state_label.setObjectName("statusDanger")
         self.state_label.style().polish(self.state_label)
         suffix = "（安全重连）" if info.get("resumed") else ""

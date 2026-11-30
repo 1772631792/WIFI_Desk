@@ -1,4 +1,5 @@
 """UDP 局域网自动发现：仅传设备元数据，不传密钥或画面。"""
+import ipaddress
 import json
 import os
 import random
@@ -11,6 +12,19 @@ from PySide6.QtCore import QObject, Signal
 from .wd_protocol import discovery_datagram, parse_datagram
 
 _WIFI_CACHE = {"at": 0.0, "ips": []}
+
+
+def is_lan_ip(ip: str) -> bool:
+    """判断地址是否属于常规局域网；公网/CGNAT/VPN 地址按 P2P 处理。"""
+    try:
+        addr = ipaddress.ip_address(str(ip).strip())
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    if addr.is_link_local:
+        return False
+    return bool(addr.is_private)
 
 
 def run_quiet(args, timeout: float = 2.0) -> bytes:
@@ -212,6 +226,7 @@ class DiscoveryWorker(QObject):
                     "port": int(obj.get("port", 0)),
                     "fp": str(obj.get("fp", "")),
                     "caps": obj.get("caps", {}) if isinstance(obj.get("caps"), dict) else {},
+                    "p2p": not is_lan_ip(addr[0]),
                     "seen": time.monotonic(),
                 }
                 if not info["id"] or not info["port"] or len(info["fp"]) != 64:

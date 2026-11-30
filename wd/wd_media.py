@@ -366,6 +366,10 @@ class MediaRx:
         except OSError:
             pass
 
+    def request_keyframe(self):
+        """P2P/NAT 场景下先发一包，打开本端 UDP 映射并请求首帧。"""
+        self._request_keyframe()
+
     def _run(self):
         self.decoder = H264Decoder(self.codec)
         try:

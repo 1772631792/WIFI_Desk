@@ -11,6 +11,7 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QColor, QImage, QPainter
 
 from . import wd_clipboard, wd_config, wd_crypto, wd_input
+from .wd_discovery import is_lan_ip
 from .wd_protocol import MessageSender, recv_msg, send_msg
 
 AUTH_WAIT_SECONDS = 60
@@ -30,6 +31,26 @@ FILE_CHUNK_SIZE = 128 * 1024
 FILE_WINDOW = 2 * 1024 * 1024    # 发送队列最多积压 2MB，避免大文件把内存顶爆
 FILE_MAX_BYTES = 8 * 1024 ** 3
 _FINE_TIMER = False
+
+
+def resolve_server_fingerprint(expected: str, server_pem: str,
+                               allow_tofu: bool = False):
+    """校验服务端证书指纹；P2P 手动端点首次连接允许 TOFU。
+
+    返回 (指纹, 是否首次记录)。发现设备永远带指纹，走严格校验；只有用户
+    手动添加的 P2P/局域网端点才允许空指纹。
+    """
+    if not server_pem:
+        raise ValueError("服务端证书缺失")
+    actual = wd_crypto.fingerprint(server_pem)
+    expected = str(expected or "").strip().lower()
+    if expected:
+        if actual != expected:
+            raise ValueError("服务端身份与发现/配置信息不一致，已中止")
+        return actual, False
+    if not allow_tofu:
+        raise ValueError("发现信息缺少服务端指纹")
+    return actual, True
 
 
 def enable_fine_timer() -> bool:
@@ -754,6 +775,7 @@ class ClientHandler:
             self.server.session_started.emit({
                 "id": client_id, "name": name, "ip": self.addr[0],
                 "code": wd_crypto.short_code(actual), "auto": auto, "resumed": resumed,
+                "p2p": not is_lan_ip(self.addr[0]),
             })
             threading.Thread(target=self._recv_loop, daemon=True, name="wd-ctrl-recv").start()
             self.heartbeat_thread = threading.Thread(
@@ -1329,6 +1351,9 @@ class ClientSession(QObject):
                 on_cursor=self._on_cursor)
             self.media_epoch = epoch
             rx.start()
+            # 先发一个加密关键帧请求：NAT 打洞后本端 UDP 映射可能还没建立，
+            # 服务端直接推视频会被丢弃；这一包同时完成开洞和首帧请求。
+            rx.request_keyframe()
         except Exception as exc:
             try:
                 sock.close()
@@ -1398,6 +1423,14 @@ class ClientSession(QObject):
             if not ip or not port:
                 raise ValueError("设备地址无效")
             self.sock = socket.create_connection((ip, port), timeout=5)
+            # 手动 P2P 可能填的是域名；媒体通道要用实际解析出的 IP，避免
+            # 每个 UDP 包重复解析或走到不同的 CDN/入口。
+            try:
+                peer_ip = self.sock.getpeername()[0]
+                if peer_ip:
+                    ip = peer_ip
+            except OSError:
+                pass
             if not self.alive:
                 return
             self.sock.settimeout(5.0)
@@ -1410,9 +1443,15 @@ class ClientSession(QObject):
             if typ != "TLS_READY":
                 raise ValueError("服务端未进入加密阶段")
             server_pem = str(meta.get("cert", ""))
-            expected = str(self.device.get("fp", ""))
-            if not server_pem or wd_crypto.fingerprint(server_pem) != expected:
-                raise ValueError("服务端身份与发现信息不一致，已中止")
+            expected = str(self.device.get("fp", "") or "")
+            server_fp, tofu = resolve_server_fingerprint(
+                expected, server_pem,
+                bool(self.device.get("p2p") or self.device.get("manual")))
+            expected = server_fp
+            if tofu:
+                # P2P 首次连接：服务端身份未知，记录本次证书指纹（TOFU）。
+                self.device["fp"] = server_fp
+                self.log.emit(f"首次 P2P 连接，记录服务端指纹 {wd_crypto.short_code(server_fp)}")
             ctx = wd_crypto.tls_context(wd_config.APP_DIR, False, peer_pem=server_pem)
             self.sock = ctx.wrap_socket(self.sock, server_hostname=None)
             self.sock.setblocking(True)
@@ -1438,7 +1477,9 @@ class ClientSession(QObject):
             self.last_seq = -1
             self.await_full = False
             self.connected.emit({"name": self.device.get("name", ""), "w": w, "h": h,
-                                 "id": self.device.get("id", ""), "server_name": meta.get("name", "")})
+                                 "id": self.device.get("id", ""), "server_name": meta.get("name", ""),
+                                 "fp": actual, "ip": ip, "port": port,
+                                 "p2p": bool(self.device.get("p2p"))})
             self.state.emit("已连接")
             self.sender = MessageSender(self.sock, on_error=self._on_send_error)
             self.sender.start()
