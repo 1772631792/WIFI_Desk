@@ -41,6 +41,26 @@ VERSION_FILE = """VSVersionInfo(
 )
 """
 
+# Qt 只用 QtCore/QtGui/QtWidgets；QML、Quick、Pdf、虚拟键盘等全部排除。
+# win32com/Pythonwin 是 pywin32 的附带模块，本项目不导入，comtypes 只依赖自己的
+# 生成模块；排除后打开 dxcam 仍能正常采集。
+EXCLUDE_MODULES = (
+    "PySide6.QtQml",
+    "PySide6.QtQuick",
+    "PySide6.QtQuickWidgets",
+    "PySide6.QtPdf",
+    "PySide6.QtPdfWidgets",
+    "PySide6.QtVirtualKeyboard",
+    "PySide6.QtTest",
+    "PySide6.QtHelp",
+    "PySide6.QtMultimedia",
+    "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineWidgets",
+    "win32com",
+    "Pythonwin",
+    "comtypes.test",
+)
+
 
 def release_name(version: str) -> str:
     return f"{APP_NAME}_V{version}"
@@ -108,6 +128,45 @@ def make_zip(version: str) -> Path:
     return archive
 
 
+def prune_runtime(root: Path) -> None:
+    """删除 PyInstaller 收集到、但运行时明确不用的文件。
+
+    这里只处理能由自检/代码搜索确认的文件；Qt 模块主要靠 EXCLUDE_MODULES，
+    不在构建后盲删 Qt DLL，避免 GUI 插件缺依赖。
+    """
+    internal = root / "_internal"
+    removed = 0
+    files = (
+        "cv2/opencv_videoio_ffmpeg*.dll",   # 只用 imencode/resize，不用 VideoCapture
+        "PIL/_avif*.pyd",                    # 不处理 AVIF
+        "PySide6/opengl32sw.dll",            # 只用 QtWidgets 光栅绘制，不用 Qt Quick
+    )
+    for pattern in files:
+        for path in internal.glob(pattern):
+            try:
+                removed += path.stat().st_size
+                path.unlink()
+            except OSError:
+                pass
+    # 只保留中文 Qt 翻译，标准按钮仍能本地化；其余语言包不参与运行。
+    translations = internal / "PySide6" / "translations"
+    if translations.is_dir():
+        for path in translations.glob("*.qm"):
+            if "zh_CN" not in path.name:
+                try:
+                    removed += path.stat().st_size
+                    path.unlink()
+                except OSError:
+                    pass
+    for rel in ("Pythonwin", "win32com", "comtypes/test"):
+        path = internal / rel
+        if path.is_dir():
+            removed += sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+            shutil.rmtree(path, ignore_errors=True)
+    if removed:
+        print(f"裁剪运行时冗余：{removed / 1024 / 1024:.1f} MB")
+
+
 def sha256_of(path: Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -131,11 +190,15 @@ def build(version: str) -> int:
         "--collect-all", "dxcam",
         "--collect-all", "comtypes",
         "--collect-all", "av",
+    ]
+    for module in EXCLUDE_MODULES:
+        cmd.extend(["--exclude-module", module])
+    cmd.extend([
         "--distpath", str(DIST),
         "--workpath", str(BUILD),
         "--specpath", str(BUILD),
         str(ENTRY),
-    ]
+    ])
     print(f"开始打包 V{version}：")
     print("  " + " ".join(cmd))
     result = subprocess.run(cmd, cwd=ROOT)
@@ -155,6 +218,7 @@ def build(version: str) -> int:
         shutil.rmtree(final_dir, ignore_errors=True)
     move_dir(built, final_dir)
     exe = final_dir / f"{APP_NAME}.exe"
+    prune_runtime(final_dir)
 
     log = exe.parent / "selftest.log"
     if log.exists():

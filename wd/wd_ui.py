@@ -18,8 +18,8 @@ from .wd_discovery import DiscoveryWorker, primary_ip, run_quiet
 from .wd_input import qt_key_to_vk
 from .wd_session import ClientSession, ServerSession
 
-QUALITY_PRESETS = ["auto", "office", "sharp", "qhd60", "pixel", "latency", "power"]
-QUALITY_LABELS = ["自动", "清晰办公", "超清", "2K 60", "无损文字", "流畅 60", "节能"]
+QUALITY_PRESETS = ["auto", "office", "sharp", "clarity", "qhd60", "pixel", "latency", "power"]
+QUALITY_LABELS = ["自动", "清晰办公", "超清", "清晰优先", "2K 60", "无损文字", "流畅 60", "节能"]
 ZOOM_INDEX = {"fit": 0, "width": 1, "one": 2}
 
 

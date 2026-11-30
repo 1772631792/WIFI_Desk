@@ -1,7 +1,9 @@
+# 只用 cv2 的缩放/颜色转换/编码，headless 版避免额外 GUI 依赖；
+# 若机器上已装 opencv-python，先卸载再安装本文件，避免两个包争用 cv2。
 PySide6>=6.11.0
 Pillow>=11.3.0
 numpy>=2.2.6
-opencv-python>=4.13.0
+opencv-python-headless>=4.13.0
 cryptography>=50.0.2
 dxcam>=0.3.0
 comtypes>=1.5.0

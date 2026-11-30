@@ -31,6 +31,14 @@ CANDIDATES = {
 _NV12_CODECS = {"h264_qsv", "h264_mf", "h264_nvenc", "h264_amf",
                 "hevc_qsv", "hevc_mf", "hevc_nvenc", "hevc_amf"}
 
+# 4:4:4 目前只有软件编码器可靠支持；硬件编码器基本停在 4:2:0。
+_444_CODECS = {"libx264", "libx265"}
+
+# OpenCV/PyAV 的 RGB→YUV 走 BT.601 limited range；显式写进码流，避免解码端按
+# 未指定范围猜测，出现发灰或发黑。
+_COLOR_RANGE_MPEG = 1
+_COLOR_SPACE_BT601 = 6
+
 # CRF 在不同编码器里刻度不同：x265 通常比 x264 高 4 档，主观画质才接近。
 _CRF_OFFSET = {"libx264": 0, "libx265": 4, "libsvtav1": 12}
 
@@ -45,17 +53,34 @@ def family_of(name: str) -> str:
     return "hevc" if name.startswith("hevc") or name == "libx265" else "h264"
 
 
+def _pixel_format(name: str, chroma: str) -> str:
+    """按编码器和色度模式选输入像素格式。"""
+    if chroma == "444" and name in _444_CODECS:
+        return "yuv444p"
+    return "nv12" if name in _NV12_CODECS else "yuv420p"
+
+
 def _open_encoder(name: str, options: dict, width: int, height: int,
-                  fps: int, bitrate: int, gop: int, crf: int = 0):
+                  fps: int, bitrate: int, gop: int, crf: int = 0,
+                  chroma: str = "420"):
     ctx = CodecContext.create(name, "w")
     ctx.width = int(width)
     ctx.height = int(height)
-    ctx.pix_fmt = "nv12" if name in _NV12_CODECS else "yuv420p"
+    ctx.pix_fmt = _pixel_format(name, chroma)
     ctx.time_base = Fraction(1, max(1, int(fps)))
     ctx.framerate = Fraction(max(1, int(fps)), 1)
     ctx.bit_rate = int(bitrate)
     ctx.gop_size = max(1, int(gop))
     ctx.max_b_frames = 0
+    # 解码端按码流里的范围/矩阵转换；不写的话不同播放器可能按 BT.709/limited
+    # 猜测，导致颜色和本地原图对不上。
+    try:
+        ctx.color_range = _COLOR_RANGE_MPEG
+        ctx.colorspace = _COLOR_SPACE_BT601
+        ctx.color_primaries = _COLOR_SPACE_BT601
+        ctx.color_trc = _COLOR_SPACE_BT601
+    except AttributeError:
+        pass
     if options:
         opts = dict(options)
         if crf:
@@ -65,10 +90,17 @@ def _open_encoder(name: str, options: dict, width: int, height: int,
             value = int(crf) + _CRF_OFFSET.get(name, 0)
             if name == "libx264":
                 opts["crf"] = str(value)
-                opts["x264-params"] = f"vbv-maxrate={kbps}:vbv-bufsize={kbps}:vbv-init=0"
+                # 屏幕内容优先保文字边缘：AQ 模式 2 偏向暗部/细节，轻微负 deblock
+                # 保留清晰度，psy-rd 只加很小的心理视觉权重，避免过度锐化。
+                opts["x264-params"] = (
+                    f"vbv-maxrate={kbps}:vbv-bufsize={kbps}:vbv-init=0:"
+                    "aq-mode=2:deblock=-1,-1:psy-rd=1.0,0.15")
             elif name == "libx265":
                 opts["crf"] = str(value)
-                opts["x265-params"] = f"vbv-maxrate={kbps}:vbv-bufsize={kbps}:log-level=error"
+                # SAO 会把小字边缘抹平；关闭 SAO、轻负 deblock，并保留少量 psy。
+                opts["x265-params"] = (
+                    f"vbv-maxrate={kbps}:vbv-bufsize={kbps}:log-level=error:"
+                    "sao=0:deblock=-1,-1:aq-mode=2:psy-rd=1.0:psy-rdoq=1.0")
         ctx.options = opts
     return ctx
 
@@ -111,8 +143,10 @@ def _to_frame(rgb: np.ndarray, width: int, height: int, pix_fmt: str):
 
 
 def _benchmark(name: str, options: dict, width: int, height: int,
-               fps: int, bitrate: int, crf: int = 0, sample=None) -> float:
-    ctx = _open_encoder(name, options, width, height, fps, bitrate, max(1, fps), crf)
+               fps: int, bitrate: int, crf: int = 0, sample=None,
+               chroma: str = "420") -> float:
+    ctx = _open_encoder(name, options, width, height, fps, bitrate, max(1, fps),
+                        crf, chroma)
     if sample is not None and sample.shape[0] and sample.shape[1]:
         frame = sample
         if (frame.shape[1], frame.shape[0]) != (width, height):
@@ -134,19 +168,23 @@ def _benchmark(name: str, options: dict, width: int, height: int,
 
 
 def select_encoder(width: int, height: int, fps: int, bitrate: int,
-                   crf: int = 0, family: str = "auto", sample=None):
+                   crf: int = 0, family: str = "auto", sample=None,
+                   chroma: str = "420"):
     """实测选编码器：能跟上帧率的前提下优先 H.265（同画质更省带宽）。
 
     sample 传入真实抓屏帧时按内容实测；否则用空白图，容易低估复杂画面的耗时。
+    chroma="444" 时只考虑软件 4:4:4 编码器，硬件编码器不参与。
     """
     family = family if family in CANDIDATES else "auto"
     families = ("hevc", "h264") if family == "auto" else (family,)
     results = []
     for fam in families:
         for name, hardware, options in CANDIDATES.get(fam, ()):
+            if chroma == "444" and (hardware or name not in _444_CODECS):
+                continue
             try:
                 elapsed = _benchmark(name, options, width, height, fps, bitrate,
-                                     crf, sample)
+                                     crf, sample, chroma)
                 results.append((elapsed, name, fam, hardware, options))
             except Exception:
                 continue
@@ -173,12 +211,16 @@ def select_encoder(width: int, height: int, fps: int, bitrate: int,
 class H264Encoder:
     def __init__(self, width: int, height: int, fps: int = 30, bitrate: int = 8_000_000,
                  codec: str = "", crf: int = 0, family: str = "auto", sample=None,
-                 fast: bool = False):
+                 fast: bool = False, chroma: str = "420"):
         self.width = int(width)
         self.height = int(height)
         self.fps = max(1, int(fps))
         self.bitrate = max(500_000, int(bitrate))
         self.crf = max(0, int(crf))
+        self.chroma = "444" if str(chroma) == "444" else "420"
+        if codec and self.chroma == "444" and codec not in _444_CODECS:
+            # 缓存里可能是硬件编码器；清晰档必须回退到软件 4:4:4。
+            codec = ""
         if codec:
             options = next((dict(opt) for items in CANDIDATES.values()
                             for name, _hw, opt in items if name == codec), {})
@@ -188,14 +230,16 @@ class H264Encoder:
                 codec, hardware, options, family_of(codec))
         else:
             self.name, self.hardware, self.options, self.family = select_encoder(
-                self.width, self.height, self.fps, self.bitrate, self.crf, family, sample)
+                self.width, self.height, self.fps, self.bitrate, self.crf, family,
+                sample, self.chroma)
         # 编码跟不上时先换 ultrafast（保住分辨率），比直接降分辨率观感好得多。
         self.fast = bool(fast and self.name in ("libx264", "libx265"))
         if self.fast:
             self.options = dict(self.options)
             self.options["preset"] = "ultrafast"
         self.ctx = _open_encoder(self.name, self.options, self.width, self.height,
-                                 self.fps, self.bitrate, max(1, self.fps), self.crf)
+                                 self.fps, self.bitrate, max(1, self.fps), self.crf,
+                                 self.chroma)
         self.pix_fmt = self.ctx.pix_fmt
         self.pts = 0
         self.force_keyframe = True
@@ -225,7 +269,8 @@ class H264Encoder:
                 return
             try:
                 self.ctx = _open_encoder(self.name, self.options, self.width, self.height,
-                                         self.fps, bitrate, max(1, self.fps), crf)
+                                         self.fps, bitrate, max(1, self.fps), crf,
+                                         self.chroma)
                 self.pix_fmt = self.ctx.pix_fmt
                 self.force_keyframe = True
             except Exception:

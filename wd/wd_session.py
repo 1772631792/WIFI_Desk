@@ -185,8 +185,8 @@ class ClientHandler:
         if quality not in _capture().PRESETS:
             quality = "auto"
         self.quality = quality
-        # 无损档走图块通道；视频通道保留但不发帧，切回其它档位能立刻恢复。
-        self.tile_mode = quality == "pixel"
+        # 混合档走图块通道；视频通道保留但不发帧，切回其它档位能立刻恢复。
+        self.tile_mode = bool(_capture().PRESETS[quality].get("hybrid", False))
         self.hybrid_video = False
         self.capture = _capture().ScreenCapture(quality)
         self.qos = _capture().AdaptiveQuality(quality)
@@ -281,9 +281,9 @@ class ClientHandler:
         self.capture.set_preset(preset)
         self.qos.set_preset(preset)
         self.capture.params = self.qos.params
-        want_tiles = preset == "pixel"
+        want_tiles = bool(self.capture.params.get("hybrid", False))
         if want_tiles and not self.tile_mode:
-            # 切到无损：停发视频帧，图块通道先补一张完整画面。
+            # 切到混合档：停发视频帧，图块通道先补一张完整画面。
             # 视频通道不拆，切回其它档位能立刻恢复，不用重新协商。
             self.tile_mode = True
             self.capture.prev = None
@@ -350,6 +350,8 @@ class ClientHandler:
             fps = max(1, int(self.qos.params["fps"]))
             bitrate = int(self.qos.params["bitrate"])
             crf = int(self.qos.params.get("crf", 20))
+            chroma = str(self.qos.params.get("chroma", "420"))
+            codec_hint = str(self.qos.params.get("codec", "") or "")
             ew = max(2, int(size[1]) // 2 * 2)
             eh = max(2, int(size[0]) // 2 * 2)
             family = str(self.server.config.get("codec", "auto") or "auto").lower()
@@ -360,22 +362,26 @@ class ClientHandler:
                 sample = None
             # 选型要逐个实测编码器，QSV 光建会话就要 0.8~0.9 秒，全跑一遍 2 秒多。
             # 记住上次选中的编码器，重连直接用它，避免每次连上都先卡两秒。
-            cached = str(self.server.config.get("encoder", "") or "")
+            cached = codec_hint or str(self.server.config.get("encoder", "") or "")
             encoder = None
             if cached:
                 try:
                     encoder = wd_codec.H264Encoder(ew, eh, fps, bitrate, crf=crf,
-                                                   codec=cached, family=family)
+                                                   codec=cached, family=family,
+                                                   chroma=chroma)
                 except Exception:
                     encoder = None
                     self.server.config.set("encoder", "")
             if encoder is None:
                 encoder = wd_codec.H264Encoder(ew, eh, fps, bitrate, crf=crf,
-                                               family=family, sample=sample)
+                                               family=family, sample=sample,
+                                               chroma=chroma)
                 self.server.config.set("encoder", encoder.name)
             self.encoder = encoder
             self.family = encoder.family
-            self.codec_name = f"{encoder.name}{'(硬件)' if encoder.hardware else '(软件)'}"
+            chroma_label = "·4:4:4" if encoder.chroma == "444" else ""
+            self.codec_name = (f"{encoder.name}{'(硬件)' if encoder.hardware else '(软件)'}"
+                               f"{chroma_label}")
             self.server.log.emit(f"视频编码：{self.codec_name} {ew}x{eh}@{fps}（{encoder.family}）")
         except Exception as exc:
             self.server.log.emit(f"视频通道启动失败：{type(exc).__name__}: {exc}")
@@ -412,8 +418,10 @@ class ClientHandler:
             fps = max(1, int(self.qos.params["fps"]))
             bitrate = int(self.qos.params["bitrate"])
             crf = int(self.qos.params.get("crf", 20))
+            chroma = str(self.qos.params.get("chroma", "420"))
         # 偶数宽高：H.264 4:2:0 编码要求，缩放后也要满足。
-        scale = 1.0 if self.tile_mode else self.encode_scale
+        # 混合档只有运动段走视频；静态图块仍是原分辨率。
+        scale = self.encode_scale if (not self.tile_mode or self.hybrid_video) else 1.0
         ew = max(2, int(cur.shape[1] * scale) // 2 * 2)
         eh = max(2, int(cur.shape[0] * scale) // 2 * 2)
         try:
@@ -421,6 +429,7 @@ class ClientHandler:
                      or self.encoder.width != ew
                      or self.encoder.height != eh
                      or abs(self.encoder.fps - fps) >= 5
+                     or self.encoder.chroma != chroma
                      or self.encoder.fast != self.encode_fast)
             if stale:
                 old, self.encoder = self.encoder, None
@@ -431,14 +440,16 @@ class ClientHandler:
                 # 重建时沿用已选定的编码器，不再重新跑基准（那会卡住画面几百毫秒）。
                 encoder = wd_codec.H264Encoder(
                     ew, eh, fps, bitrate, codec=self.force_codec or (old.name if old else ""),
-                    crf=crf, family=self.family, fast=self.encode_fast)
+                    crf=crf, family=self.family, fast=self.encode_fast, chroma=chroma)
                 self.encoder = encoder
                 self.family = encoder.family
                 if encoder.family != previous:
                     # 中途换了编码格式，主控端要重建对应解码器。
                     self._send("MEDIA_CODEC", codec=encoder.family, priority=True)
+                chroma_label = "·4:4:4" if encoder.chroma == "444" else ""
                 self.codec_name = (f"{encoder.name}"
-                                   f"{'(硬件)' if encoder.hardware else '(软件)'}")
+                                   f"{'(硬件)' if encoder.hardware else '(软件)'}"
+                                   f"{chroma_label}")
                 self.server.log.emit(
                     f"视频编码：{self.codec_name} {ew}x{eh}@{self._effective_fps()}"
                     + ("" if self.encode_scale >= 1.0 else
@@ -581,7 +592,8 @@ class ClientHandler:
         with self.capture_lock:
             self.qos.observe(self.peer_rtt, pending=pending, dropped=dropped_delta, loss=loss)
             target = int(self.qos.params["bitrate"])
-        if self.media_ok and not self.tile_mode and self.enc_ema > 0:
+        if (self.media_ok and self.encoder is not None and self.enc_ema > 0
+                and (not self.tile_mode or self.hybrid_video)):
             base_fps = max(15, int(self.qos.params.get("fps", 30)))
             budget = 1000.0 / max(1, self._effective_fps())
             load = self.enc_ema + self.grab_ema

@@ -22,22 +22,34 @@ _CAMERA_LOCK = threading.Lock()
 # crf 为 H.264 恒定质量：ABR 在画面突然变化时会先糊一段，CRF 立刻按内容给足码率。
 PRESETS = {
     "auto": {"tile": 96, "fps": 30, "quality": 93, "dynamic_ratio": 0.55,
-             "full_chroma": True, "zlib_level": 2, "bitrate": 30_000_000, "crf": 19},
+             "full_chroma": True, "zlib_level": 2, "bitrate": 30_000_000, "crf": 19,
+             "hybrid": True, "chroma": "420"},
     "office": {"tile": 64, "fps": 30, "quality": 96, "dynamic_ratio": 0.80,
-               "full_chroma": True, "zlib_level": 3, "bitrate": 20_000_000, "crf": 19},
+               "full_chroma": True, "zlib_level": 3, "bitrate": 20_000_000, "crf": 19,
+               "hybrid": True, "chroma": "420"},
     "sharp": {"tile": 48, "fps": 30, "quality": 98, "dynamic_ratio": 0.92,
-              "full_chroma": True, "zlib_level": 2, "bitrate": 60_000_000, "crf": 16},
+              "full_chroma": True, "zlib_level": 2, "bitrate": 60_000_000, "crf": 16,
+              "hybrid": True, "chroma": "420"},
+    # 清晰优先：静态文字/表格走无损图块，滚动和视频走软件 4:4:4。
+    # 4:4:4 保留 ClearType 的彩色边缘，代价是比 4:2:0 多 20%~40% 码率。
+    "clarity": {"tile": 64, "fps": 30, "quality": 96, "dynamic_ratio": 0.55,
+                "full_chroma": True, "zlib_level": 2, "bitrate": 40_000_000, "crf": 17,
+                "hybrid": True, "chroma": "444", "codec": "libx264"},
+    # 2K 60 帧：软件编码一般喂不满，跟不上会自动降帧率（保分辨率）。
+    "qhd60": {"tile": 64, "fps": 60, "quality": 96, "dynamic_ratio": 0.55,
+              "full_chroma": True, "zlib_level": 1, "bitrate": 90_000_000, "crf": 18,
+              "hybrid": False, "chroma": "420"},
     # 无损档：改走图块通道，RGB 原样压缩。H.264 的 4:2:0 会把 ClearType 的
     # 子像素彩边抹成一片灰，字看着就"糊"；办公场景宁可多占点带宽也要字是实的。
     "pixel": {"tile": 64, "fps": 24, "quality": 98, "dynamic_ratio": 0.95,
-              "full_chroma": True, "zlib_level": 1, "bitrate": 24_000_000, "crf": 18},
-    # 2K 60 帧：软件编码一般喂不满，跟不上会自动降帧率（保分辨率）。
-    "qhd60": {"tile": 64, "fps": 60, "quality": 96, "dynamic_ratio": 0.55,
-              "full_chroma": True, "zlib_level": 1, "bitrate": 90_000_000, "crf": 18},
+              "full_chroma": True, "zlib_level": 1, "bitrate": 24_000_000, "crf": 18,
+              "hybrid": True, "chroma": "420"},
     "latency": {"tile": 160, "fps": 60, "quality": 82, "dynamic_ratio": 0.35,
-                "full_chroma": False, "zlib_level": 1, "bitrate": 40_000_000, "crf": 22},
+                "full_chroma": False, "zlib_level": 1, "bitrate": 40_000_000, "crf": 22,
+                "hybrid": False, "chroma": "420"},
     "power": {"tile": 192, "fps": 15, "quality": 75, "dynamic_ratio": 0.55,
-              "full_chroma": False, "zlib_level": 1, "bitrate": 6_000_000, "crf": 26},
+              "full_chroma": False, "zlib_level": 1, "bitrate": 6_000_000, "crf": 26,
+              "hybrid": False, "chroma": "420"},
 }
 
 
@@ -57,7 +69,7 @@ class AdaptiveQuality:
         self._set_floors()
 
     def _set_floors(self):
-        if self.preset in ("office", "sharp", "pixel", "qhd60"):
+        if self.preset in ("office", "sharp", "clarity", "pixel", "qhd60"):
             self.floor_quality = 85
         elif self.preset in ("latency", "power"):
             self.floor_quality = 55
