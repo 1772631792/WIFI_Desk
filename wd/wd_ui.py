@@ -19,7 +19,17 @@ from .wd_input import qt_key_to_vk
 from .wd_session import ClientSession, ServerSession
 
 QUALITY_PRESETS = ["auto", "office", "sharp", "clarity", "qhd60", "pixel", "latency", "power"]
-QUALITY_LABELS = ["自动", "清晰办公", "超清", "清晰优先", "2K 60", "无损文字", "流畅 60", "节能"]
+QUALITY_LABELS = ["自动", "清晰办公", "超清", "清晰优先", "2K 60", "无损文字", "流畅 60（低画质）", "节能"]
+QUALITY_TIPS = [
+    "默认：静止逐像素无损，运动自动视频压缩",
+    "文字/网页/代码，码率中等",
+    "高码率、低 CRF，适合图片和设计稿",
+    "运动也使用软件 4:4:4，文字最清晰；CPU 占用更高",
+    "2K 60：静止无损，运动 4:2:0；编码跟不上会降帧率",
+    "RGB 图块通道，静止逐像素无损",
+    "60 FPS 优先，运动画质较低",
+    "低码率、低帧率，适合弱网/老机器",
+]
 ZOOM_INDEX = {"fit": 0, "width": 1, "one": 2}
 TOOLBAR_HEIGHT = 52
 DEFAULT_SERVICE_PORT = 47382
@@ -287,6 +297,8 @@ class SettingsDialog(QDialog):
         layout.addWidget(QLabel("显示与性能"))
         self.quality_combo = QComboBox()
         self.quality_combo.addItems(QUALITY_LABELS)
+        for index, tip in enumerate(QUALITY_TIPS):
+            self.quality_combo.setItemData(index, tip, Qt.ToolTipRole)
         layout.addWidget(QLabel("性能预设"))
         layout.addWidget(self.quality_combo)
         self.theme_combo = QComboBox()
@@ -388,11 +400,9 @@ def _display_pixmap(img: QImage, logical: QSize, dpr: float,
     """把解码帧缩放到显示尺寸。
 
     远程画面被缩小显示时，H.264 解码本身偏软，再叠一次双线性重采样，
-    小字边缘就被抹平了——看起来就是"糊"。这里改成面积平均缩放（保留更多
-    高频细节）并补一档轻度锐化，同样的带宽下文字会干净不少。
-
-    fast=True 用于 60 FPS/高负载：改用双线性缩放并跳过锐化，把 UI 线程的
-    时间留给输入和重绘。30 FPS 仍走面积缩放 + 锐化。
+    小字边缘就被抹平了——看起来就是"糊"。质量模式用 Lanczos 缩放保留
+    高频细节，再补一档轻度锐化；fast 模式用双线性并跳过锐化，把 UI 线程
+    的时间留给输入和重绘。
     """
     if logical.width() <= 0 or logical.height() <= 0:
         return QPixmap.fromImage(img)
@@ -409,7 +419,12 @@ def _display_pixmap(img: QImage, logical: QSize, dpr: float,
             rows = np.frombuffer(img.constBits(), dtype=np.uint8).reshape(
                 img.height(), img.bytesPerLine())
             src = rows[:, : img.width() * 3].reshape(img.height(), img.width(), 3)
-            interp = cv2.INTER_LINEAR if fast else cv2.INTER_AREA
+            interp = cv2.INTER_LINEAR if fast else cv2.INTER_LANCZOS4
+            # 2K/4K 缩到窗口时缩小比例很大，线性缩放会把小字直接抹软；
+            # 这种情况下即使 60 FPS 也用 Lanczos，只省掉后面的锐化。
+            scale_ratio = target.width() / max(1, img.width())
+            if fast and scale_ratio < 0.6:
+                interp = cv2.INTER_LANCZOS4
             small = cv2.resize(src, (target.width(), target.height()), interpolation=interp)
             if sharpen and not fast:
                 amount = min(0.5, 0.15 + 0.5 * (1.0 - target.width() / max(1, img.width())))
@@ -587,6 +602,8 @@ class RemoteWindow(QWidget):
 
         self.quality_combo = QComboBox()
         self.quality_combo.addItems(QUALITY_LABELS)
+        for index, tip in enumerate(QUALITY_TIPS):
+            self.quality_combo.setItemData(index, tip, Qt.ToolTipRole)
         preset_index = QUALITY_PRESETS.index(self.client.quality) if self.client.quality in QUALITY_PRESETS else 0
         self.quality_combo.setCurrentIndex(preset_index)
         self.quality_combo.currentIndexChanged.connect(
