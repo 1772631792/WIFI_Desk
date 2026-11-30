@@ -354,6 +354,15 @@ class ClientHandler:
             return False
         return True
 
+    def _encode_size(self, width: int, height: int, scale: float = 1.0):
+        """按档位的 max_width/max_height 限制编码分辨率，同时保证偶数宽高。"""
+        max_w = int(self.qos.params.get("max_width", 0) or 0)
+        max_h = int(self.qos.params.get("max_height", 0) or 0)
+        if max_w > 0 and max_h > 0:
+            scale = min(scale, max_w / max(1, width), max_h / max(1, height))
+        return (max(2, int(width * scale) // 2 * 2),
+                max(2, int(height * scale) // 2 * 2))
+
     def _start_media(self, peer_port: int, size) -> dict:
         """在 TLS 已认证的信道上分发一次性媒体密钥，之后视频走加密 UDP。"""
         if int(peer_port) <= 0:
@@ -373,8 +382,7 @@ class ClientHandler:
             crf = int(self.qos.params.get("crf", 20))
             chroma = str(self.qos.params.get("chroma", "420"))
             codec_hint = str(self.qos.params.get("codec", "") or "")
-            ew = max(2, int(size[1]) // 2 * 2)
-            eh = max(2, int(size[0]) // 2 * 2)
+            ew, eh = self._encode_size(size[1], size[0])
             family = str(self.server.config.get("codec", "auto") or "auto").lower()
             sample = None
             try:
@@ -443,8 +451,7 @@ class ClientHandler:
         # 偶数宽高：H.264 4:2:0 编码要求，缩放后也要满足。
         # 混合档只有运动段走视频；静态图块仍是原分辨率。
         scale = self.encode_scale if (not self.tile_mode or self.hybrid_video) else 1.0
-        ew = max(2, int(cur.shape[1] * scale) // 2 * 2)
-        eh = max(2, int(cur.shape[0] * scale) // 2 * 2)
+        ew, eh = self._encode_size(cur.shape[1], cur.shape[0], scale)
         try:
             stale = (self.encoder is None
                      or self.encoder.width != ew

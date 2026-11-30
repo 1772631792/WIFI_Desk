@@ -35,10 +35,11 @@ PRESETS = {
     "clarity": {"tile": 64, "fps": 30, "quality": 96, "dynamic_ratio": 0.55,
                 "full_chroma": True, "zlib_level": 2, "bitrate": 40_000_000, "crf": 17,
                 "hybrid": True, "chroma": "444", "codec": "libx264"},
-    # 2K 60 帧：运动走视频，静止补无损图块；软件编码喂不满 60 时自动降帧率保分辨率。
+    # 1080P 超清（内部 key 保留 qhd60 兼容旧配置）：固定 1080p 输出，60 FPS，
+    # 高码率视频，不切无损图块，避免“静止清晰/运动发糊”来回跳。
     "qhd60": {"tile": 64, "fps": 60, "quality": 96, "dynamic_ratio": 0.55,
-              "full_chroma": True, "zlib_level": 1, "bitrate": 90_000_000, "crf": 18,
-              "hybrid": True, "chroma": "420"},
+              "full_chroma": True, "zlib_level": 1, "bitrate": 80_000_000, "crf": 16,
+              "hybrid": False, "chroma": "420", "max_width": 1920, "max_height": 1080},
     # 无损档：改走图块通道，RGB 原样压缩。H.264 的 4:2:0 会把 ClearType 的
     # 子像素彩边抹成一片灰，字看着就"糊"；办公场景宁可多占点带宽也要字是实的。
     "pixel": {"tile": 64, "fps": 24, "quality": 98, "dynamic_ratio": 0.95,
@@ -46,7 +47,7 @@ PRESETS = {
               "hybrid": True, "chroma": "420"},
     "latency": {"tile": 160, "fps": 60, "quality": 82, "dynamic_ratio": 0.35,
                 "full_chroma": False, "zlib_level": 1, "bitrate": 40_000_000, "crf": 22,
-                "hybrid": True, "chroma": "420"},
+                "hybrid": False, "chroma": "420"},
     "power": {"tile": 192, "fps": 15, "quality": 75, "dynamic_ratio": 0.55,
               "full_chroma": False, "zlib_level": 1, "bitrate": 6_000_000, "crf": 26,
               "hybrid": False, "chroma": "420"},

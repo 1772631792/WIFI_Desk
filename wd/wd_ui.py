@@ -19,13 +19,13 @@ from .wd_input import qt_key_to_vk
 from .wd_session import ClientSession, ServerSession
 
 QUALITY_PRESETS = ["auto", "office", "sharp", "clarity", "qhd60", "pixel", "latency", "power"]
-QUALITY_LABELS = ["自动", "清晰办公", "超清", "清晰优先", "2K 60", "无损文字", "流畅 60（低画质）", "节能"]
+QUALITY_LABELS = ["自动", "清晰办公", "超清", "清晰优先", "1080P 超清", "无损文字", "流畅 60（低画质）", "节能"]
 QUALITY_TIPS = [
     "默认：静止逐像素无损，运动自动视频压缩",
     "文字/网页/代码，码率中等",
     "高码率、低 CRF，适合图片和设计稿",
     "运动也使用软件 4:4:4，文字最清晰；CPU 占用更高",
-    "2K 60：静止无损，运动 4:2:0；编码跟不上会降帧率",
+    "固定 1080p、60 FPS、高码率视频；稳定不来回切清晰度",
     "RGB 图块通道，静止逐像素无损",
     "60 FPS 优先，运动画质较低",
     "低码率、低帧率，适合弱网/老机器",
