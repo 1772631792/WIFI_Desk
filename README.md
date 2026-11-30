@@ -102,7 +102,7 @@
 - **不内置打洞信令服务器**：P2P 入口需要你的服务器先完成 NAT 打洞/端口映射，再把对端 `host:port` 填进「添加 P2P」；软件负责直连、LAN/P2P 识别和证书指纹校验。
 - **文件传输会占带宽**：走控制 TCP，传输时画面自动降到 8 FPS；大文件期间远控体验明显变差。
 - **静态画面帧率会偏低**：采集是事件驱动的，没新画面时标题栏可能显示 15 FPS 左右，这是省资源设计，不是掉帧。
-- **打包体积较大**：当前便携包约 137 MB（含 PySide6 / PyAV / OpenCV 运行时）；构建脚本已改用 headless OpenCV，并排除 QML、Quick、Pdf、虚拟键盘和 pywin32 冗余模块，下次重新打包会明显变小；首次连接还要核对证书指纹。
+- **打包体积仍偏大**：当前 V2.0 便携包约 107.2 MB（含 PySide6 / PyAV / OpenCV 运行时）；已改用 headless OpenCV，并排除 QML、Quick、Pdf、虚拟键盘和 pywin32 冗余模块，打包时还会裁剪 61 MB 运行时冗余；首次连接还要核对证书指纹。
 
 ## 实测参考（1080p，同机回环）
 
@@ -133,6 +133,14 @@ python main.py --self-test  # 不开界面，检查配置/采集/编码器/TLS
 ```bash
 python build.py 2.0    # → dist/WiFiDesk_V2.0/ 与 dist/WiFiDesk_V2.0_portable.zip
 ```
+
+当前 V2.0 发布包：
+
+- [GitHub Release V2.0](https://github.com/1772631792/WIFI_Desk/releases/tag/V2.0)
+- `WiFiDesk_V2.0_portable.zip`：107.2 MB
+- SHA-256：`ade425353dc396f6804d72bc301ec190c4b2e1a2cca993600739ef05971148e2`
+
+解压后双击 `WiFiDesk_V2.0\WiFiDesk.exe` 即可运行。
 
 ---
 
