@@ -554,6 +554,8 @@ class RemoteWindow(QWidget):
         super().changeEvent(event)
         if event.type() in (QEvent.ActivationChange, QEvent.WindowStateChange):
             self._update_grab_active()
+        if event.type() == QEvent.WindowStateChange and not self.isMinimized():
+            self._schedule_view()
 
     def hideEvent(self, event):
         self._suspend_input()
@@ -692,7 +694,7 @@ class RemoteWindow(QWidget):
     def _schedule_view(self):
         # 用成员 QTimer 而不是 singleShot(callable)：窗口关闭后定时器随对象一起销毁，
         # 不会回调到已释放的控件上。已排队时不再重启，合并同一轮事件循环里的多帧。
-        if not self._view_timer.isActive():
+        if not self.isMinimized() and not self._view_timer.isActive():
             self._view_timer.start()
 
     def resizeEvent(self, event):
@@ -730,7 +732,7 @@ class RemoteWindow(QWidget):
         self.update_view()
 
     def update_view(self):
-        if self._in_view:
+        if self._in_view or self.isMinimized():
             return
         self._in_view = True
         try:

@@ -13,7 +13,7 @@ from PySide6.QtGui import QColor, QImage, QPainter
 
 from . import wd_clipboard, wd_config, wd_crypto, wd_input
 from .wd_discovery import is_lan_ip
-from .wd_protocol import MessageSender, recv_msg, send_msg
+from .wd_protocol import MEDIA_DIRECT, MessageSender, recv_msg, send_msg
 
 AUTH_WAIT_SECONDS = 60
 HEARTBEAT_INTERVAL = 1.0
@@ -388,8 +388,8 @@ class ClientHandler:
         return (max(align, int(width * scale) // align * align),
                 max(align, int(height * scale) // align * align))
 
-    def _start_media(self, peer_port: int, size, sample=None) -> dict:
-        """在 TLS 已认证的信道上分发一次性媒体密钥，之后视频走加密 UDP。"""
+    def _start_media(self, peer_port: int, size, sample=None, direct=False) -> dict:
+        """在已认证的 TLS 信道上协商 UDP 视频及其一次性密钥。"""
         if int(peer_port) <= 0:
             return {}
         tx = None
@@ -401,7 +401,8 @@ class ClientHandler:
             tx = wd_media.MediaTx(self.addr[0], int(peer_port), key, prefix,
                                   self.media_epoch,
                                   bitrate=int(self.qos.params.get("bitrate", 8_000_000)),
-                                  scope_id=self.addr[3] if len(self.addr) == 4 else 0)
+                                  scope_id=self.addr[3] if len(self.addr) == 4 else 0,
+                                  direct=direct)
             tx.start_control(self._on_key_request)
             # 编码器在握手阶段就建好：既能把编码格式告诉主控端，也省掉首帧的选型延迟。
             fps = max(1, int(self.qos.base["fps"]))
@@ -452,7 +453,8 @@ class ClientHandler:
         self.media_acked = 0.0
         self.media_acked_once = False
         return {"port": tx.local_port, "key": key.hex(), "nonce": prefix.hex(),
-                "epoch": self.media_epoch, "codec": self.family}
+                "epoch": self.media_epoch, "codec": self.family,
+                "mode": MEDIA_DIRECT if direct else "aes-gcm"}
 
     def _on_key_request(self):
         encoder = self.encoder
@@ -830,7 +832,9 @@ class ClientHandler:
             self.sender.start()
             media = {}
             if str(self.server.config.get("media", "auto")).lower() != "off":
-                media = self._start_media(media_port, size, sample)
+                direct = (meta.get("media_mode") == MEDIA_DIRECT and is_lan_ip(self.addr[0])
+                          and is_lan_ip(self.sock.getsockname()[0]))
+                media = self._start_media(media_port, size, sample, direct=direct)
             self._send("HELLO_OK", session_id=secrets.token_hex(8), epoch=self.epoch,
                        w=int(size[1]), h=int(size[0]), fps=screen.params["fps"],
                        name=self.server.config.device_name, resume=self.resume_token,
@@ -1395,7 +1399,7 @@ class ClientSession(QObject):
         self.media_sock = sock
         return int(sock.getsockname()[1])
 
-    def _start_media(self, peer, meta: dict, w: int, h: int):
+    def _start_media(self, peer, meta: dict, w: int, h: int, allow_direct=False):
         info = meta.get("media")
         sock, self.media_sock = self.media_sock, None
         if not isinstance(info, dict) or not info or sock is None:
@@ -1411,6 +1415,9 @@ class ClientSession(QObject):
             nonce = bytes.fromhex(str(info.get("nonce", "")))
             port = int(info.get("port", 0))
             epoch = int(info.get("epoch", 1))
+            direct = info.get("mode") == MEDIA_DIRECT
+            if direct and not allow_direct:
+                raise ValueError("对端选择了未协商的视频传输方式")
             if len(key) != 16 or len(nonce) != 4 or port <= 0:
                 raise ValueError("媒体参数无效")
             rx = wd_media.MediaRx(
@@ -1418,7 +1425,7 @@ class ClientSession(QObject):
                 on_frame=self._on_media_rgb, on_snapshot=self._on_media_rgb,
                 on_keyframe=self._media_key, sock=sock, peer=(peer[0], port, *peer[2:]),
                 codec=str(info.get("codec", "h264") or "h264"),
-                on_cursor=self._on_cursor)
+                on_cursor=self._on_cursor, direct=direct)
             self.media_epoch = epoch
             rx.start()
             # 先发一个加密关键帧请求：NAT 打洞后本端 UDP 映射可能还没建立，
@@ -1432,6 +1439,8 @@ class ClientSession(QObject):
             self.log.emit(f"视频通道未启用，使用图块：{exc}")
             return
         self.media = rx
+        self.log.emit("视频通道：局域网直传（帧校验，无画面加密）" if direct
+                      else "视频通道：AES-GCM 加密")
         self.codec_name = str(info.get("codec", "h264"))
         self.mode = "H.265" if self.codec_name == "hevc" else "H.264"
 
@@ -1536,9 +1545,11 @@ class ClientSession(QObject):
             if actual != expected:
                 raise ValueError("TLS 服务端证书校验失败")
             media_port = self._reserve_media_socket(self.sock.family)
+            allow_direct = (not self.device.get("p2p") and is_lan_ip(ip)
+                            and is_lan_ip(self.sock.getsockname()[0]))
             self._send("HELLO", id=self.config.device_id, name=self.config.device_name,
                        fp=self.config.fingerprint, quality=self.quality,
-                       media_port=media_port)
+                       media_port=media_port, media_mode=MEDIA_DIRECT if allow_direct else "aes-gcm")
             typ, meta, _ = recv_msg(self.sock)
             if typ != "HELLO_OK":
                 raise ValueError("握手失败")
@@ -1559,7 +1570,7 @@ class ClientSession(QObject):
             self.state.emit("已连接")
             self.sender = MessageSender(self.sock, on_error=self._on_send_error)
             self.sender.start()
-            self._start_media(peer, meta, w, h)
+            self._start_media(peer, meta, w, h, allow_direct=allow_direct)
             threading.Thread(target=self._recv_loop, daemon=True, name="wd-frame-recv").start()
             self._send("QUALITY", preset=self.quality, priority=True)
             while self.alive:

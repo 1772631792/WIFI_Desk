@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 MAGIC = b"WFD1"
 VERSION = 1
+MEDIA_DIRECT = "direct-hmac"
 SEND_CHUNK_SIZE = 256 * 1024
 
 # 发现报文加密：同一局域网的其它扫描器只能看到随机字节，只有 WiFiDesk 能解开。
@@ -133,7 +134,10 @@ class MessageSender:
                         break
                 self._video_count += 1
             item = (batch, video)
-            (self._priority_items if priority else self._items).append(item)
+            if priority:
+                self._append_priority(item)
+            else:
+                self._items.append(item)
             self._cond.notify()
             return True
 
@@ -147,9 +151,21 @@ class MessageSender:
                     item for item in self._priority_items
                     if item[0][0][0] != "INPUT2"
                 )
-            self._priority_items.append(([("INPUT2", payload, {})], False))
+            self._append_priority(([("INPUT2", payload, {})], False))
             self._cond.notify()
             return True
+
+    def _append_priority(self, item):
+        batch, video = item
+        if not video and len(batch) == 1 and self._priority_items:
+            previous, previous_video = self._priority_items[-1]
+            if not previous_video and len(previous) == 1 and batch[0][0] == previous[0][0]:
+                kind, payload, _ = batch[0]
+                if kind == "CURSOR_POS" or (kind == "INPUT2" and payload.startswith(b"M")
+                                             and previous[0][1].startswith(b"M")):
+                    self._priority_items[-1] = item
+                    return
+        self._priority_items.append(item)
 
     def pending_frames(self) -> int:
         with self._cond:

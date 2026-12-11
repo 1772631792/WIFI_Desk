@@ -11,6 +11,20 @@ from wd.wd_ui import RemoteWindow
 
 
 class InputFocusTests(unittest.TestCase):
+    def test_pointer_moves_coalesce_without_crossing_clicks(self):
+        outgoing, incoming = socket.socketpair()
+        with outgoing, incoming:
+            sender = MessageSender(outgoing)
+            incoming.settimeout(1)
+            for item in (b"M1", b"M2", b"click", b"M3", b"M4", b"key"):
+                sender.send_input(item)
+            sender.start()
+            try:
+                self.assertEqual([recv_msg(incoming)[2] for _ in range(4)],
+                                 [b"M2", b"click", b"M4", b"key"])
+            finally:
+                sender.stop()
+
     def test_reset_replaces_unsent_input_and_stays_in_order(self):
         outgoing, incoming = socket.socketpair()
         with outgoing, incoming:

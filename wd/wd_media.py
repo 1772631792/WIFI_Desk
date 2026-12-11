@@ -1,5 +1,6 @@
-"""加密 UDP 视频通道：H.264/H.265 分片、AES-GCM、重组、NACK 重传与关键帧恢复。"""
+"""UDP 视频分片、组帧、认证和丢包恢复。"""
 import collections
+import hmac
 import select
 import socket
 import struct
@@ -13,9 +14,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from .wd_codec import H264Decoder
 
 MAGIC = b"WFV1"
+DIRECT_MAGIC = b"WFV2"
 VERSION = 1
 HEADER = struct.Struct(">4sBBIIIHHH")
 HEADER_SIZE = HEADER.size
+FRAME_AUTH = struct.Struct(">IIB")
 TAG_SIZE = 16
 MTU = 1200
 MAX_PAYLOAD = MTU - HEADER_SIZE - TAG_SIZE
@@ -51,9 +54,19 @@ def _nack_prefix(prefix: bytes) -> bytes:
     return bytes(byte ^ 0xAA for byte in prefix)
 
 
+def _frame_tag(key, epoch, frame_id, flags, payload):
+    mac = hmac.new(key, FRAME_AUTH.pack(epoch, frame_id, flags), "sha256")
+    mac.update(payload)
+    return mac.digest()[:TAG_SIZE]
+
+
+def _direct_key(session_key):
+    return hmac.digest(session_key, b"WiFiDesk direct video v2", "sha256")
+
+
 class MediaTx:
     def __init__(self, peer_ip: str, peer_port: int, key: bytes, nonce_prefix: bytes,
-                 epoch: int = 1, bitrate: int = 8_000_000, sock=None, scope_id=0):
+                 epoch: int = 1, bitrate: int = 8_000_000, sock=None, scope_id=0, direct=False):
         ipv6 = ":" in peer_ip
         self.peer = ((peer_ip, int(peer_port), 0, scope_id) if ipv6 else (peer_ip, int(peer_port)))
         if sock is None:
@@ -69,6 +82,7 @@ class MediaTx:
         self.sock.setblocking(True)
         self.local_port = self.sock.getsockname()[1]
         self.aes = AESGCM(key)
+        self.direct_key = _direct_key(key) if direct else None
         self.nonce_prefix = bytes(nonce_prefix[:4]).ljust(4, b"\x00")
         self.request_prefix = _flip_prefix(self.nonce_prefix)
         self.nack_prefix = _nack_prefix(self.nonce_prefix)
@@ -202,21 +216,30 @@ class MediaTx:
              frame_id: int = 0, cursor: bool = False):
         if len(payload) > MAX_FRAME_BYTES:
             raise ValueError("视频帧过大")
-        count = max(1, (len(payload) + MAX_PAYLOAD - 1) // MAX_PAYLOAD)
-        if count > MAX_FRAGMENTS:
-            raise ValueError("视频帧分片过多")
         flags = ((FLAG_KEY if keyframe else 0) | (FLAG_RAW if raw else 0)
                  | (FLAG_CURSOR if cursor else 0))
+        frame_id &= 0xFFFFFFFF
+        limit = MAX_PAYLOAD
+        magic = MAGIC
+        if self.direct_key is not None:
+            payload = _frame_tag(self.direct_key, self.epoch, frame_id, flags, payload) + payload
+            limit = MTU - HEADER_SIZE
+            magic = DIRECT_MAGIC
+        count = max(1, (len(payload) + limit - 1) // limit)
+        if count > MAX_FRAGMENTS:
+            raise ValueError("视频帧分片过多")
         with self.lock:
             self._pace(len(payload))
             for index in range(count):
-                chunk = payload[index * MAX_PAYLOAD:(index + 1) * MAX_PAYLOAD]
+                chunk = payload[index * limit:(index + 1) * limit]
                 self.seq = (self.seq + 1) & 0xFFFFFFFFFFFFFFFF
                 header = HEADER.pack(
-                    MAGIC, VERSION, flags, self.epoch, frame_id & 0xFFFFFFFF,
+                    magic, VERSION, flags, self.epoch, frame_id,
                     self.seq, index, count, len(chunk))
-                nonce = self.nonce_prefix + struct.pack(">Q", self.seq)
-                packet = header + self.aes.encrypt(nonce, chunk, header)
+                if self.direct_key is None:
+                    nonce = self.nonce_prefix + struct.pack(">Q", self.seq)
+                    chunk = self.aes.encrypt(nonce, chunk, header)
+                packet = header + chunk
                 try:
                     self.sock.sendto(packet, self.peer)
                 except OSError:
@@ -238,12 +261,13 @@ class MediaTx:
 class MediaRx:
     def __init__(self, key: bytes, nonce_prefix: bytes, width: int, height: int,
                  epoch: int = 1, on_frame=None, on_snapshot=None, on_keyframe=None,
-                 sock=None, peer=None, codec: str = "h264", on_cursor=None):
+                 sock=None, peer=None, codec: str = "h264", on_cursor=None, direct=False):
         self.width = int(width)
         self.height = int(height)
         self.epoch = int(epoch)
         self.codec = codec if codec in ("h264", "hevc") else "h264"
         self.aes = AESGCM(key)
+        self.direct_key = _direct_key(key) if direct else None
         self.nonce_prefix = bytes(nonce_prefix[:4]).ljust(4, b"\x00")
         self.request_prefix = _flip_prefix(self.nonce_prefix)
         self.nack_prefix = _nack_prefix(self.nonce_prefix)
@@ -400,6 +424,7 @@ class MediaRx:
         with self.decoder_lock:
             self.decoder = H264Decoder(self.codec)
         try:
+            self.sock.setblocking(False)
             next_repair = 0.0
             while self.running:
                 try:
@@ -409,11 +434,15 @@ class MediaRx:
                 if not ready:
                     self._expire()
                     continue
-                try:
-                    data, _addr = self.sock.recvfrom(4096)
-                except OSError:
-                    break
-                self._handle(data)
+                for _ in range(64):
+                    try:
+                        data, addr = self.sock.recvfrom(4096)
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        return
+                    if self.direct_key is None or addr == self.peer:
+                        self._handle(data)
                 now = time.monotonic()
                 if now >= next_repair:
                     self._expire()
@@ -445,10 +474,21 @@ class MediaRx:
             following = frame_id == self.last_frame_id + 1
             if complete and (following or keyframe or raw):
                 self.pending.pop(frame_id)
+                payload = b"".join(entry["parts"])
+                if self.direct_key is not None:
+                    content = memoryview(payload)[TAG_SIZE:]
+                    if (len(payload) < TAG_SIZE or len(content) > MAX_FRAME_BYTES
+                            or not hmac.compare_digest(payload[:TAG_SIZE], _frame_tag(
+                                self.direct_key, self.epoch, frame_id, entry["flags"], content))):
+                        self.decode_errors += 1
+                        self.need_keyframe = True
+                        self._request_keyframe()
+                        continue
+                    payload = content
                 self.lost += frame_id - self.last_frame_id - 1
                 self.last_frame_id = frame_id
                 self.last_frame_seq = entry["first_seq"] + entry["count"] - 1
-                self._deliver(b"".join(entry["parts"]), keyframe, raw,
+                self._deliver(payload, keyframe, raw,
                               bool(entry["flags"] & FLAG_CURSOR))
                 continue
             since = entry["last_part"] if not complete else entry["at"]
@@ -462,24 +502,28 @@ class MediaRx:
             self._request_keyframe()
 
     def _handle(self, data: bytes):
-        if len(data) < HEADER_SIZE + TAG_SIZE:
+        tag_size = TAG_SIZE if self.direct_key is None else 0
+        if not HEADER_SIZE + tag_size <= len(data) <= MTU:
             return
         header = data[:HEADER_SIZE]
         magic, version, flags, epoch, frame_id, seq, frag_index, frag_count, length = \
             HEADER.unpack(header)
-        if magic != MAGIC or version != VERSION or epoch != self.epoch:
+        expected = MAGIC if self.direct_key is None else DIRECT_MAGIC
+        if magic != expected or version != VERSION or epoch != self.epoch:
             return
-        if length > MAX_PAYLOAD or len(data) != HEADER_SIZE + length + TAG_SIZE:
+        if len(data) != HEADER_SIZE + length + tag_size:
             return
         if frag_count < 1 or frag_count > MAX_FRAGMENTS or frag_index >= frag_count:
             return
         if frame_id <= self.last_frame_id or seq <= frag_index or seq in self.seen:
             return
-        nonce = self.nonce_prefix + struct.pack(">Q", seq)
-        try:
-            chunk = self.aes.decrypt(nonce, data[HEADER_SIZE:], header)
-        except Exception:
-            return
+        chunk = data[HEADER_SIZE:]
+        if self.direct_key is None:
+            nonce = self.nonce_prefix + struct.pack(">Q", seq)
+            try:
+                chunk = self.aes.decrypt(nonce, chunk, header)
+            except Exception:
+                return
         if not self._accept_seq(seq):
             return
         self.bytes += len(data)

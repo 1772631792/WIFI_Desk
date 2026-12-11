@@ -137,6 +137,9 @@ def _to_frame(rgb: np.ndarray, width: int, height: int, pix_fmt: str):
             return av.VideoFrame.from_ndarray(buf, format="nv12")
         if not source.flags.writeable:
             source = source.copy()
+        if pix_fmt == "rgb24":
+            # DXGI/PIL 的采集帧由调用方持有，PyAV 可以直接引用这块 RGB 内存。
+            return av.VideoFrame.from_numpy_buffer(source, format="rgb24")
         frame = av.VideoFrame.from_ndarray(source, format="rgb24")
         return frame.reformat(format=pix_fmt)
     frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(rgb), format="rgb24")

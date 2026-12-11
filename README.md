@@ -4,7 +4,7 @@
   <img src="icon.png" alt="WiFiDesk" width="160" />
 </p>
 
-一个自己用的 Windows 局域网远程桌面。日常远程电脑太多，试过一圈主流的免费局域网远控：要么操作繁琐、要么画面发糊，局域网直连的效果还不如商业软件走公网。于是按"局域网内要做到比商业软件联网更好"的目标自己写了一个：DXGI 抓屏、H.265/H.264 硬件/软件编码、UDP 加密视频通道、键鼠二进制注入。
+一个自己用的 Windows 局域网远程桌面。日常远程电脑太多，试过一圈主流的免费局域网远控：要么操作繁琐、要么画面发糊，局域网直连的效果还不如商业软件走公网。于是按"局域网内要做到比商业软件联网更好"的目标自己写了一个：DXGI 抓屏、H.265/H.264 硬件/软件编码、UDP 视频通道、键鼠二进制注入。
 
 目标是**局域网内的画质、帧率、延迟对标商业远控**，而不是做一个通用产品：没有账号、没有中转服务器、不经过公网，两台机器在同一网段就能用。
 
@@ -18,8 +18,8 @@
 
 - **发现**：UDP 47381 支持 IPv4 广播和 IPv6 链路本地组播。被控端开启「允许连接」后主动公布设备，同一台电脑只列一份。连接优先尝试 Wi-Fi，失败后尝试已发现的其他地址。Wi-Fi 的 IPv4 冲突时，两端更新后可通过 IPv6 连接。
 - **P2P/公网端点**：支持添加服务器打洞后得到的 `host:port`，自动区分“局域网 / P2P”；首次连接记录服务端证书指纹（TOFU），后续严格校验。软件不绑定具体打洞服务器协议，信令和端口映射由你的服务器完成。
-- **安全**：TLS 1.2+ 双向自签证书 + 证书指纹 TOFU；私钥用 DPAPI 保护；媒体层 AES-GCM，密钥经 TLS 一次性分发。
-- **视频**：DXGI Desktop Duplication 采集（硬件加速窗口不黑块）→ H.265 / H.264 编码（CRF 恒定质量 + 1 秒 VBV 上限）→ ≤1200 字节 UDP 分片 → AES-GCM → UDP。
+- **安全**：握手、键鼠、剪贴板和文件继续使用双向 TLS。新版两端协商后，局域网 UDP 画面采用明文分片和逐帧 HMAC 校验。公网 P2P 和旧版兼容仍使用逐片 AES-GCM，TCP 图块回退继续使用 TLS。
+- **视频**：DXGI Desktop Duplication 采集 → H.265 / H.264 编码 → ≤1200 字节 UDP 分片。局域网接收端验证整帧后才解码，NACK 和关键帧请求继续认证。
 - **稳定清晰的画面**：自动和清晰优先持续以原分辨率传输 4:4:4 视频，保留小字和彩色边缘。清晰办公在大范围运动时切到 4:4:4 视频，静止后恢复无损 RGB 图块。
 - **可靠性**：序号重放窗口 + NACK 逐包重传（丢 1 片实测 47ms 补齐，不再等关键帧）+ 缺口请求关键帧 + 断线 resume。
 - **输入**：键鼠走紧凑二进制（鼠标 5 字节、按键 3 字节），TCP_NODELAY；指针形状（PNG）与位置单独下发，由主控端按原生分辨率绘制，不参与画面缩放和压缩。
@@ -259,7 +259,7 @@ ClientHandler._send_loop(screen)                     # 线程 wd-client-handler
 │  ├─ 编码器 stale 检查（尺寸/fps/fast/强制编码器）→ 必要时重建
 │  ├─ encoder.encode(cur) → EncodedFrame(data, keyframe)
 │  └─ media_tx.send(data, keyframe, frame_id)
-│     ├─ 分片 ≤1200B，逐片 AES-GCM（nonce = 前缀 + seq）
+│     ├─ 分片 ≤1200B。局域网逐帧 HMAC，兼容及公网路径逐片 AES-GCM
 │     ├─ 1 秒码率突发额度限速
 │     └─ 保留最近 512 个包用于 NACK 重发
 └─ 每秒 _publish_stats() → qos.observe() + 自适应 + stats.emit()
@@ -270,13 +270,13 @@ ClientSession._recv_loop()                            # 线程 wd-frame-recv（�
 MediaRx._run()                                        # 线程 wd-media-rx
 ├─ recvfrom → _handle()
 │  ├─ 校验 magic/version/epoch/长度 → _accept_seq（4096 重放窗口）
-│  ├─ AES-GCM 解密 → 按 frame_id 重组
+│  ├─ 按 frame_id 重组。AES-GCM 路径逐片解密，直传路径重组后校验
 │  ├─ 发现序号缺口 → _maybe_nack()（8ms 节流，最多点名 16 个）
 │  └─ 齐了 → _deliver() → H264Decoder.decode() → cv2 YUV→RGB
 └─ on_frame → ClientSession._on_media_rgb() → QImage.copy → frame_ready
 ```
 
-`MediaTx._handle_nack()` 从 history 直接重发原密文（同 seq、同 nonce，不重复加密）。关键帧丢失时 `MediaRx` 发 `WFQ1` 请求，服务端 `encoder.request_keyframe()`。
+`MediaTx._handle_nack()` 从 history 直接重发原 UDP 包。关键帧丢失时 `MediaRx` 发 `WFQ1` 请求，服务端调用 `encoder.request_keyframe()`。
 
 ## 6. 键鼠注入
 
@@ -392,7 +392,7 @@ UDP 视频通道（`wd/wd_media.py`）：`WFV1` 视频分片、`WFQ1` 关键帧�
 2. **TLS 上不要并发阻塞读**。读写都在同一 socket 时，`recv_exact` 必须先查 `sock.pending()` 再 `select`，否则握手读进 SSL 缓冲的数据 select 看不到，双方互等直到超时。
 3. **编码器选型使用真实抓屏帧**。空白图容易低估复杂画面的编码耗时。
 4. **关键帧不要 `decoder.reset()`**。IDR 本身会让解码器重置；每次重建 CodecContext 是 5–10ms 卡顿，1 秒 GOP 就是每秒卡一下。
-5. **NACK 重发必须发原密文**。同 seq 重新加密会复用 GCM nonce；重复包由接收端重放窗口丢弃。
+5. **NACK 重发使用原包**。加密路径避免复用 GCM nonce，接收端按分片序号去重。
 6. **鼠标坐标是归一化的**，与编码分辨率、缩放无关；`HELLO_OK` 的 w/h 是远端真实屏幕尺寸，不是码流尺寸。
 7. **`MediaTx` 的限速按整帧**、突发额度 1–4MB；改成逐片 sleep 会把帧率压到 20 左右。
 8. **子进程一律走 `wd_discovery.run_quiet()`**，否则窗口模式下每次调用都会闪一个黑框。
