@@ -14,6 +14,10 @@
 
 远端 1920×1080 桌面（1080P 超清档、适应窗口模式）：窗口模式下整屏可见，连同远端任务栏一起显示；顶部一行是模式、帧率、分辨率、延迟与自适应状态，工具栏可切换画质、缩放、窗口模式和文件传输。
 
+![WiFiDesk 1:1 原分辨率预览](preview_v3.png)
+
+1:1 原分辨率下远程操作 CodeBuddy：顶部状态栏显示 `自动`、`1920×1080-60 fps`、`1080P 超清`，小字与彩色边缘按原生像素呈现。
+
 ## 主要特性
 
 - **发现**：UDP 47381 支持 IPv4 广播和 IPv6 链路本地组播。被控端开启「允许连接」后主动公布设备，同一台电脑只列一份。连接优先尝试 Wi-Fi，失败后尝试已发现的其他地址。Wi-Fi 的 IPv4 冲突时，两端更新后可通过 IPv6 连接。
@@ -138,9 +142,16 @@ python build.py 2.0    # → dist/WiFiDesk_V2.0/ 与 dist/WiFiDesk_V2.0_portable
 
 - [GitHub Release V2.0](https://github.com/1772631792/WIFI_Desk/releases/tag/V2.0)
 - `WiFiDesk_V2.0_portable.zip`：107.2 MB
-- SHA-256：`ade425353dc396f6804d72bc301ec190c4b2e1a2cca993600739ef05971148e2`
+- SHA-256：`e94c7556c6cf6d68ce30b450a8d10a49e0fd3ca064e4c18cd0f25ff0312feb0d`
 
 解压后双击 `WiFiDesk_V2.0\WiFiDesk.exe` 即可运行。
+
+发布到 GitHub Release（走代理，覆盖同名附件）：
+
+```bash
+python release.py --dry-run   # 只检查令牌、产物和连通性
+python release.py             # 创建或复用 V2.0 并上传
+```
 
 ---
 
