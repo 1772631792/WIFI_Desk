@@ -8,7 +8,7 @@ import threading
 import time
 import zlib
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter
 
 from . import wd_clipboard, wd_config, wd_crypto, wd_input
@@ -101,6 +101,7 @@ class ServerSession(QObject):
     session_ended = Signal(str)
     stats = Signal(dict)
     log = Signal(str)
+    _clipboard_requested = Signal(object)
 
     def __init__(self, config, parent=None):
         super().__init__(parent)
@@ -111,6 +112,30 @@ class ServerSession(QObject):
         self.pending = {}
         self.lock = threading.Lock()
         self.resume_tokens = {}
+        self._clipboard_requested.connect(self._run_clipboard_request, Qt.QueuedConnection)
+
+    def _run_clipboard_request(self, request):
+        call, done, result = request
+        if done.is_set():
+            return
+        try:
+            result.append(call())
+        except Exception as exc:
+            result.append(exc)
+        finally:
+            done.set()
+
+    def clipboard_call(self, call):
+        done = threading.Event()
+        result = []
+        self._clipboard_requested.emit((call, done, result))
+        if not done.wait(1.0):
+            done.set()
+            raise ValueError("本机剪贴板暂时不可用")
+        value = result[0]
+        if isinstance(value, Exception):
+            raise value
+        return value
 
     def start(self):
         if self.running:
@@ -236,6 +261,8 @@ class ClientHandler:
         self.capture_lock = threading.Lock()
         self._black_notified = False
         self._input_blocked_at = 0.0
+        self.clipboard_v2 = False
+        self._copy_sequence = 0
         self.resume_token = ""
         self.peer_rtt = 0.0
         self.peer_rtt_at = 0.0
@@ -490,7 +517,23 @@ class ClientHandler:
             self._refresh.set()
             self._frame_ready.set()
 
-    def _reply_clipboard(self):
+    def _reply_clipboard(self, after_copy=False, sequence=0):
+        if self.clipboard_v2:
+            try:
+                if after_copy:
+                    for _ in range(10):
+                        time.sleep(0.04)
+                        if not sequence or wd_clipboard.sequence_number() != sequence:
+                            break
+                    else:
+                        return
+                content = self.server.clipboard_call(wd_clipboard.read_content)
+                if content:
+                    kind, data = wd_clipboard.encode_content(content)
+                    self._send("CLIP_CONTENT", data, priority=True, kind=kind)
+            except (OSError, ValueError) as exc:
+                self.server.log.emit(f"剪贴板发送失败：{exc}")
+            return
         # 对端按下 Ctrl+C 后，被控端的应用程序写入剪贴板是异步的：分几次重读。
         text = ""
         for delay in (0.06, 0.08, 0.12, 0.2):
@@ -837,6 +880,7 @@ class ClientHandler:
             if typ != "HELLO" or str(meta.get("fp", "")) != actual:
                 raise ValueError("加密握手身份不一致")
             preset = str(meta.get("quality", "auto"))
+            self.clipboard_v2 = meta.get("clipboard") == wd_clipboard.CLIPBOARD_VERSION
             self._apply_preset(preset)
             try:
                 media_port = int(meta.get("media_port", 0) or 0)
@@ -869,7 +913,7 @@ class ClientHandler:
             self._send("HELLO_OK", session_id=secrets.token_hex(8), epoch=self.epoch,
                        w=int(size[1]), h=int(size[0]), fps=screen.params["fps"],
                        name=self.server.config.device_name, resume=self.resume_token,
-                       media=media)
+                       media=media, clipboard=wd_clipboard.CLIPBOARD_VERSION if self.clipboard_v2 else 0)
             self.server.session_started.emit({
                 "id": client_id, "name": name, "ip": self.addr[0],
                 "code": wd_crypto.short_code(actual), "auto": auto, "resumed": resumed,
@@ -1160,6 +1204,10 @@ class ClientHandler:
                     else:
                         event = json.loads(payload.decode("utf-8"))
                     if event:
+                        if (self.clipboard_v2 and event.get("a") == "key" and event.get("down")
+                                and event.get("vk") in (0x43, 0x58)
+                                and any(vk in (0x11, 0xA2, 0xA3) for vk, _ in remote_input.keys)):
+                            self._copy_sequence = wd_clipboard.sequence_number()
                         if remote_input.apply(event):
                             self._on_input_applied(event, meta)
                         elif event.get("a") in ("down", "up", "key"):
@@ -1187,8 +1235,16 @@ class ClientHandler:
                     threading.Thread(target=wd_clipboard.set_text, args=(text,),
                                      daemon=True, name="wd-clip").start()
                     self.server.log.emit(f"已同步剪贴板文本（{len(text)} 字）")
+            elif typ == "CLIP_CONTENT" and self.clipboard_v2:
+                try:
+                    content = wd_clipboard.decode_content(meta.get("kind"), payload)
+                    # 同一控制通道有序，安装剪贴板后再处理后续 Ctrl+V。
+                    self.server.clipboard_call(lambda: self.alive and wd_clipboard.install_content(content))
+                except (OSError, ValueError) as exc:
+                    self.server.log.emit(f"剪贴板接收失败：{exc}")
             elif typ == "CLIP_GET":
                 threading.Thread(target=self._reply_clipboard, daemon=True,
+                                 args=(bool(meta.get("after_copy")), self._copy_sequence),
                                  name="wd-clip-get").start()
             elif typ == "FILE_BEGIN":
                 self._file_begin(meta)
@@ -1245,6 +1301,7 @@ class ClientSession(QObject):
     log = Signal(str)
     file_progress = Signal(dict)
     clipboard_text = Signal(str)
+    clipboard_content = Signal(object)
     cursor_visible = Signal(bool)
     cursor_moved = Signal()
 
@@ -1294,8 +1351,10 @@ class ClientSession(QObject):
         self.cursor_on = False
         self._media_bytes_last = 0
         self._clip_last = ""
+        self.clipboard_v2 = False
         # 剪贴板只能在 GUI 线程改，接收线程通过信号转回来。
         self.clipboard_text.connect(self._apply_clipboard)
+        self.clipboard_content.connect(self._apply_clipboard_content)
 
     def start(self):
         threading.Thread(target=self._run, daemon=True, name="wd-controller").start()
@@ -1340,9 +1399,12 @@ class ClientSession(QObject):
         elif blob:
             self._send("INPUT2", blob, priority=True)
 
-    def request_clipboard(self) -> bool:
-        """Ctrl+C/X 时向被控端要一次剪贴板文本，让本地也能粘贴远端复制的内容。"""
-        return self._send("CLIP_GET", priority=True)
+    def request_clipboard(self, after_copy=False) -> bool:
+        return self._send("CLIP_GET", priority=True, after_copy=after_copy)
+
+    def _apply_clipboard_content(self, content):
+        if self.alive:
+            wd_clipboard.install_content(content)
 
     def _apply_clipboard(self, text: str):
         from PySide6.QtGui import QGuiApplication
@@ -1352,7 +1414,17 @@ class ClientSession(QObject):
         QGuiApplication.clipboard().setText(text)
 
     def push_clipboard(self) -> bool:
-        """把本机剪贴板文本推到被控端，被控端据此设置自己的剪贴板。"""
+        """把本机剪贴板内容推到被控端。"""
+        if self.clipboard_v2:
+            try:
+                content = wd_clipboard.read_content()
+                if not content:
+                    return False
+                kind, data = wd_clipboard.encode_content(content)
+                return self._send("CLIP_CONTENT", data, priority=True, kind=kind)
+            except (OSError, ValueError) as exc:
+                self.log.emit(f"剪贴板发送失败：{exc}")
+                return False
         from PySide6.QtGui import QGuiApplication
         text = QGuiApplication.clipboard().text()
         if not text or text == self._clip_last:
@@ -1614,10 +1686,12 @@ class ClientSession(QObject):
                             and is_lan_ip(self.sock.getsockname()[0]))
             self._send("HELLO", id=self.config.device_id, name=self.config.device_name,
                        fp=self.config.fingerprint, quality=self.quality,
-                       media_port=media_port, media_mode=MEDIA_DIRECT if allow_direct else "aes-gcm")
+                       media_port=media_port, media_mode=MEDIA_DIRECT if allow_direct else "aes-gcm",
+                       clipboard=wd_clipboard.CLIPBOARD_VERSION)
             typ, meta, _ = recv_msg(self.sock)
             if typ != "HELLO_OK":
                 raise ValueError("握手失败")
+            self.clipboard_v2 = meta.get("clipboard") == wd_clipboard.CLIPBOARD_VERSION
             w, h = int(meta.get("w", 0)), int(meta.get("h", 0))
             if w <= 0 or h <= 0 or w > 7680 or h > 4320:
                 raise ValueError("显示配置无效")
@@ -1726,6 +1800,11 @@ class ClientSession(QObject):
                 text = payload.decode("utf-8", "ignore")
                 if text:
                     self.clipboard_text.emit(text)
+            elif typ == "CLIP_CONTENT" and self.clipboard_v2:
+                try:
+                    self.clipboard_content.emit(wd_clipboard.decode_content(meta.get("kind"), payload))
+                except (OSError, ValueError) as exc:
+                    self.log.emit(f"剪贴板接收失败：{exc}")
             elif typ == "MEDIA_CODEC":
                 codec = str(meta.get("codec", "h264"))
                 if self.media and codec != self.codec_name:

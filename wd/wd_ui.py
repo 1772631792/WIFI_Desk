@@ -1009,6 +1009,9 @@ class RemoteWindow(QWidget):
         menu = QMenu(button)
         menu.addAction("保存远端画面", self.save_snapshot)
         menu.addAction("启动本机截图工具", self._open_local_snipping)
+        menu.addSeparator()
+        menu.addAction("取回远端剪贴板", lambda: self.client.request_clipboard())
+        menu.addAction("发送本机剪贴板", lambda: self.client.push_clipboard())
         button.setMenu(menu)
         return button
 
@@ -1122,7 +1125,7 @@ class RemoteWindow(QWidget):
             self._down_vks.discard(vk)
         self._send_input({"a": "key", "vk": vk, "down": down, "ext": ext})
         if down and ctrl and vk in (0x43, 0x58):  # Ctrl+C / Ctrl+X
-            self.client.request_clipboard()
+            self.client.request_clipboard(after_copy=True)
 
     def _peek_toolbar(self):
         if not self.isFullScreen():
