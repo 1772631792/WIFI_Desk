@@ -1761,11 +1761,16 @@ class ClientSession(QObject):
             return
         media_bytes = 0
         dec = 0.0
-        if self.media:
-            current = int(self.media.bytes)
+        chroma = ""
+        media = self.media
+        if media:
+            current = int(media.bytes)
             media_bytes = max(0, current - self._media_bytes_last)
             self._media_bytes_last = current
-            dec = float(self.media.stats().get("dec", 0.0) or 0.0)
+            media_stats = media.stats()
+            dec = float(media_stats.get("dec", 0.0) or 0.0)
+            if self.mode in ("H.264", "H.265"):
+                chroma = media_stats.get("chroma", "")
         self.stats.emit({
             "mode": self.mode,
             "fps": round(self.frames / elapsed, 1),
@@ -1774,6 +1779,7 @@ class ClientSession(QObject):
             "qos": self.qos_level,
             "qf": self.qf,
             "codec": self.codec_name,
+            "chroma": chroma,
             "dec": round(dec, 1),
             "w": self.remote_size[0] or (self.canvas.width() if self.canvas else 0),
             "h": self.remote_size[1] or (self.canvas.height() if self.canvas else 0),

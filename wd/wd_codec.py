@@ -327,6 +327,7 @@ class H264Decoder:
         self.codec = codec if codec in ("h264", "hevc") else "h264"
         self.ctx = CodecContext.create(self.codec, "r")
         self.lock = threading.Lock()
+        self.chroma = ""
 
     def _reset_locked(self):
         try:
@@ -334,6 +335,7 @@ class H264Decoder:
         except Exception:
             pass
         self.ctx = CodecContext.create(self.codec, "r")
+        self.chroma = ""
 
     def reset(self):
         with self.lock:
@@ -346,6 +348,16 @@ class H264Decoder:
             except Exception:
                 self._reset_locked()
                 return []
+            if frames:
+                fmt = frames[-1].format.name
+                if fmt.startswith(("gbrp", "yuv444", "yuvj444")):
+                    self.chroma = "4:4:4"
+                elif fmt.startswith(("yuv420", "yuvj420", "nv12", "p010")):
+                    self.chroma = "4:2:0"
+                elif fmt.startswith(("yuv422", "yuvj422")):
+                    self.chroma = "4:2:2"
+                else:
+                    self.chroma = ""
             return [_frame_to_rgb(frame) for frame in frames]
 
     def close(self):

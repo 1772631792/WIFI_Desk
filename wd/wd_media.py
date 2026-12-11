@@ -318,6 +318,7 @@ class MediaRx:
             pass
 
     def stats(self):
+        decoder = self.decoder
         return {
             "frames": self.frames,
             "bytes": self.bytes,
@@ -325,6 +326,7 @@ class MediaRx:
             "decode_errors": self.decode_errors,
             "dec": round(self.dec_ema, 1),
             "nacks": self.nacks,
+            "chroma": decoder.chroma if decoder else "",
         }
 
     def _maybe_nack(self, now):

@@ -1,12 +1,23 @@
 import unittest
 
 import numpy as np
+from PySide6.QtCore import QSize
 
 from wd.wd_capture import AdaptiveQuality, PRESETS, ScreenCapture
 from wd.wd_codec import H264Decoder, H264Encoder
+from wd.wd_ui import _display_target
 
 
 class QualityTests(unittest.TestCase):
+    def test_display_fit_uses_physical_pixels_and_preserves_native_1080p(self):
+        source = QSize(1920, 1080)
+        self.assertEqual(_display_target(source, QSize(1280, 720), 1.5, "fit", True), source)
+        self.assertEqual(_display_target(source, QSize(1920, 1080), 1.5, "fit", True), source)
+        self.assertEqual(_display_target(source, QSize(1200, 640), 1.5, "fit", True),
+                         QSize(1706, 960))
+        self.assertEqual(_display_target(source, QSize(1000, 700), 1.5, "width"),
+                         QSize(1500, 843))
+
     def test_merged_presets_still_load_old_settings(self):
         self.assertNotIn("pixel", PRESETS)
         self.assertNotIn("sharp", PRESETS)
@@ -27,6 +38,7 @@ class QualityTests(unittest.TestCase):
         decoder = H264Decoder()
         try:
             [decoded] = decoder.decode(encoder.encode(source).data)
+            self.assertEqual(decoder.chroma, "4:4:4")
         finally:
             decoder.close()
             encoder.close()

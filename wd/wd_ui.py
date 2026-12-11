@@ -1,5 +1,6 @@
 """PySide6 主界面：设备发现、配对授权、设置与远程窗口。"""
 import collections
+import math
 import os
 import threading
 import time
@@ -386,17 +387,26 @@ except Exception:  # pragma: no cover
     np = None
 
 
-def _display_pixmap(img: QImage, logical: QSize, dpr: float, native: bool = False) -> QPixmap:
+def _display_target(source: QSize, viewport: QSize, dpr: float, zoom: str,
+                    native_if_fits: bool = False) -> QSize:
+    if zoom == "one":
+        return source
+    width = max(1, int(viewport.width() * dpr))
+    height = max(1, int(viewport.height() * dpr))
+    if zoom == "width":
+        return source.scaled(QSize(min(width, source.width()), source.height()), Qt.KeepAspectRatio)
+    if native_if_fits and source.width() <= width and source.height() <= height:
+        return source
+    return source.scaled(QSize(width, height), Qt.KeepAspectRatio)
+
+
+def _display_pixmap(img: QImage, target: QSize, dpr: float, sharp: bool = False) -> QPixmap:
     """按物理像素缩放，固定缩放算法以维持文字边缘的一致性。"""
-    if logical.width() <= 0 or logical.height() <= 0:
-        return QPixmap.fromImage(img)
-    target = QSize(max(1, int(round(logical.width() * dpr))),
-                   max(1, int(round(logical.height() * dpr))))
-    if native or target == img.size():
+    if target == img.size():
         pix = QPixmap.fromImage(img)
         pix.setDevicePixelRatio(dpr)
         return pix
-    shrink = target.width() < img.width() - 2 or target.height() < img.height() - 2
+    shrink = target.width() < img.width() or target.height() < img.height()
     pix = None
     if shrink and cv2 is not None and np is not None and img.format() == QImage.Format_RGB888:
         try:
@@ -405,6 +415,10 @@ def _display_pixmap(img: QImage, logical: QSize, dpr: float, native: bool = Fals
             src = rows[:, : img.width() * 3].reshape(img.height(), img.width(), 3)
             interp = cv2.INTER_AREA if target.width() * 2 < img.width() else cv2.INTER_CUBIC
             small = cv2.resize(src, (target.width(), target.height()), interpolation=interp)
+            # 较小窗口的字最容易被缩软。大画布保留单次缩放以减少界面线程开销。
+            if sharp and target.width() * target.height() <= 1280 * 720:
+                soft = cv2.GaussianBlur(small, (3, 3), 0)
+                small = cv2.addWeighted(small, 1.18, soft, -0.18, 0)
             view = QImage(small.data, target.width(), target.height(),
                           target.width() * 3, QImage.Format_RGB888)
             pix = QPixmap.fromImage(view)
@@ -758,25 +772,14 @@ class RemoteWindow(QWidget):
         if area.width() < 8 or area.height() < 8:
             return
         dpr = max(1.0, self.view.devicePixelRatioF())
-        if self.zoom == "one":
-            logical = self.canvas.size() / dpr
-        elif self.zoom == "width":
-            # 用固定的可用宽度算比例，不看滚动条当前是否显示：否则"缩放→出滚动条→
-            # 视口变小→再缩放"会来回触发，表现就是窗口一改大小就卡住。
-            avail = max(1, self.scroll.width() - 18)
-            ratio = min(1.0, avail / max(1, self.canvas.width()))
-            # 只差几个百分点时直接按 1:1 显示：为了塞进窗口做 0.99 倍重采样，
-            # 反而把 1 像素的笔画抹开，得不偿失。
-            if ratio >= 0.97:
-                ratio = 1.0
-            logical = QSize(max(1, int(round(self.canvas.width() * ratio))),
-                            max(1, int(round(self.canvas.height() * ratio))))
-        else:
-            logical = self.canvas.size().scaled(area, Qt.KeepAspectRatio)
-        want = area if self.zoom == "fit" else logical
+        clarity = self.client.quality == "qhd60"
+        available = QSize(max(1, self.scroll.width() - 18), area.height()) if self.zoom == "width" else area
+        target = _display_target(self.canvas.size(), available, dpr, self.zoom, native_if_fits=clarity)
+        want = area if self.zoom == "fit" else QSize(math.ceil(target.width() / dpr),
+                                                    math.ceil(target.height() / dpr))
         if self.view.size() != want:
             self.view.setFixedSize(want)
-        pix = _display_pixmap(self.canvas, logical, dpr, native=self.zoom == "one")
+        pix = _display_pixmap(self.canvas, target, dpr, sharp=clarity)
         self.view.setPixmap(pix)
         box = self.view.size()
         shown_w = pix.width() / dpr
@@ -1069,7 +1072,8 @@ class RemoteWindow(QWidget):
         self.toolbar.hide()          # 长条工具栏不进全屏，避免盖住远端画面顶部
         screen = self.screen()
         geo = screen.geometry() if screen else None
-        fits = self._min_canvas_fits(geo.width(), geo.height()) if geo else False
+        dpr = self.view.devicePixelRatioF()
+        fits = self._min_canvas_fits(int(geo.width() * dpr), int(geo.height() * dpr)) if geo else False
         # 全屏就是满屏：放得下就 1:1，放不下整体适应，都不留滚动条
         self.zoom = "one" if fits else "fit"
         self.zoom_combo.setCurrentIndex(ZOOM_INDEX.get(self.zoom, 0))
@@ -1083,20 +1087,20 @@ class RemoteWindow(QWidget):
     def on_stats(self, data: dict):
         qos_pct = int(float(data.get("qos", 1.0)) * 100)
         qf = int(data.get("qf", 0) or 0)
-        codec = str(data.get("codec", "") or "")
-        detail = f" · {codec}" if codec else ""
+        chroma = str(data.get("chroma", "") or "")
+        detail = f" · {chroma}" if chroma else ""
         remote_w, remote_h = int(data.get("w", 0) or 0), int(data.get("h", 0) or 0)
         stream_w, stream_h = int(data.get("sw", 0) or 0), int(data.get("sh", 0) or 0)
-        # 服务端降了编码分辨率就直接标出来，否则用户只会觉得"莫名很糊"。
-        scale_txt = ""
-        if stream_w and remote_w and stream_w < remote_w:
-            scale_txt = f"（画面 {stream_w}×{stream_h}）"
+        stream = f" · {stream_w}×{stream_h}" if stream_w and stream_h else ""
+        scale = ""
+        if stream_w and self._shown_size[0]:
+            physical_width = self._shown_size[0] * self.view.devicePixelRatioF()
+            scale = f" · 显示 {physical_width / stream_w:.0%}"
         self.mode_label.setText(
-            f"{data.get('mode', '-')}{detail} · {data.get('fps', 0)} FPS"
+            f"{data.get('mode', '-')}{detail}{stream} · {data.get('fps', 0)} FPS"
         )
         self.mode_label.setToolTip(
-            f"{remote_w}×{remote_h}{scale_txt} · 延迟 {data.get('rtt', 0)} ms · "
-            f"自适应 {qos_pct}%"
+            f"远端 {remote_w}×{remote_h}{scale} · 延迟 {data.get('rtt', 0)} ms · 自适应 {qos_pct}%"
         )
         dec = float(data.get("dec", 0) or 0)
         dec_txt = f"   解码 {dec:.0f} ms" if dec else ""
