@@ -37,7 +37,7 @@ def parse_endpoint(value: str, default_port: int = DEFAULT_SERVICE_PORT):
     """解析 host:port / [IPv6]:port；只给 host 时使用默认服务端口。"""
     text = str(value).strip()
     if not text:
-        raise ValueError("请填写 P2P 地址")
+        raise ValueError("请填写对端 IP 或主机名")
     host, port = text, int(default_port)
     if text.startswith("["):
         end = text.find("]")
@@ -148,24 +148,24 @@ class DeviceRow(QWidget):
 
 
 class P2PDialog(QDialog):
-    """添加服务器打洞后的公网端点；不绑定具体服务器协议。"""
+    """按局域网地址或公网端点直接连接。"""
 
     def __init__(self, default_port: int = DEFAULT_SERVICE_PORT, parent=None):
         super().__init__(parent)
         self.result_data = None
         self.default_port = int(default_port)
-        self.setWindowTitle("添加 P2P 设备")
+        self.setWindowTitle("按地址连接")
         self.setModal(True)
         self.setFixedWidth(480)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(8)
-        title = QLabel("P2P / 公网直连")
+        title = QLabel("按地址连接")
         title.setStyleSheet("font-size:18px; font-weight:600;")
         layout.addWidget(title)
         hint = QLabel(
-            "填写打洞服务器给出的对端公网地址。只知道地址也可以先连接，"
-            "首次握手会自动记录服务端指纹；下次会严格校验。"
+            "填写被控电脑的局域网 IP，或用于 P2P 的公网地址。"
+            "只填 IP 时使用默认端口。首次连接请核对双方显示的认证短码。"
         )
         hint.setObjectName("hint")
         hint.setWordWrap(True)
@@ -178,7 +178,7 @@ class P2PDialog(QDialog):
 
         layout.addWidget(QLabel("对端地址"))
         self.endpoint_edit = QLineEdit()
-        self.endpoint_edit.setPlaceholderText("1.2.3.4:47382 或 example.com:47382")
+        self.endpoint_edit.setPlaceholderText("192.168.0.10 或 example.com:47382")
         layout.addWidget(self.endpoint_edit)
 
         layout.addWidget(QLabel("服务端指纹（可留空）"))
@@ -1179,7 +1179,7 @@ class MainWindow(QWidget):
         self.count_label.setObjectName("pill")
         head.addWidget(self.count_label)
         head.addStretch(1)
-        add_p2p = QPushButton("添加 P2P")
+        add_p2p = QPushButton("按地址连接")
         add_p2p.setObjectName("ghost")
         add_p2p.setToolTip("服务器打洞后，添加对端公网地址")
         add_p2p.clicked.connect(self.add_p2p_device)
@@ -1275,7 +1275,7 @@ class MainWindow(QWidget):
         self.devices[device_id] = device
         self._save_p2p_devices()
         self.refresh_devices()
-        self.append_log(f"已添加 P2P 设备 {device['name']} @ {host}:{port}")
+        self.append_log(f"已添加设备 {device['name']} @ {host}:{port}")
         self.on_connect(device)
 
     def _wire(self):
@@ -1348,7 +1348,7 @@ class MainWindow(QWidget):
             title = QLabel("附近还没有设备")
             title.setStyleSheet("font-size:17px; font-weight:600;")
             title.setAlignment(Qt.AlignCenter)
-            hint = QLabel("请确认两端在同一局域网，被控端已打开“允许连接”。\n如使用防火墙，请放行 UDP 47381；服务器打洞后点右上角“添加 P2P”。")
+            hint = QLabel("请确认被控端已打开“允许连接”。\n如果知道对端 IP，可点「按地址连接」直接连接。")
             hint.setObjectName("hint")
             hint.setAlignment(Qt.AlignCenter)
             hint.setWordWrap(True)
@@ -1380,7 +1380,7 @@ class MainWindow(QWidget):
             window.bind_client(client)
         client.start()
         if (device.get("p2p") or device.get("manual")) and not device.get("fp"):
-            self.append_log("P2P 首次连接：握手成功后会自动记录服务端指纹")
+            self.append_log("首次按地址连接，握手成功后会记录服务端指纹")
         self.append_log(f"正在连接 {device.get('name')} …")
         self.refresh_devices()
 
@@ -1394,7 +1394,7 @@ class MainWindow(QWidget):
             if saved is not None and not saved.get("fp"):
                 saved["fp"] = str(info["fp"])
                 self._save_p2p_devices()
-                self.append_log(f"已记录 P2P 服务端指纹 {str(info['fp'])[:12]}…")
+                self.append_log(f"已记录服务端指纹 {str(info['fp'])[:12]}…")
         self.refresh_devices()
         if any(w.client is self.client and w.isVisible() for w in self.remote_windows):
             return

@@ -245,10 +245,11 @@ class DiscoveryWorker(QObject):
                                          if link.state == "Duplicate" else "")
                             packet = discovery_datagram(
                                 {**self._pid(link.wifi, reply_net), "kind": "probe"})
-                            try:
-                                sender.sendto(packet, (link.broadcast, port))
-                            except OSError:
-                                pass
+                            for target in dict.fromkeys((link.broadcast, "255.255.255.255")):
+                                try:
+                                    sender.sendto(packet, (target, port))
+                                except OSError:
+                                    pass
                     next_probe = now + random.uniform(2.0, 4.0)
                 sources = {sender: link for link, sender in outbound.items()}
                 ready, _, _ = select.select([sock, *sources], [], [], 0.2)
