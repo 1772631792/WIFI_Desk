@@ -1,7 +1,7 @@
 import ipaddress
 import socket
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from wd.wd_discovery import DiscoveryWorker, LanInterface, network_status
 from wd.wd_session import ClientSession
@@ -35,6 +35,20 @@ class DiscoveryTests(unittest.TestCase):
             DiscoveryWorker._update_sockets(outbound, [wifi, wired])
         try:
             self.assertEqual(set(outbound), {wifi, wired})
+        finally:
+            for sock in outbound.values():
+                sock.close()
+
+    def test_conflict_address_bind_failure_falls_back_to_interface_routing(self):
+        wifi = LanInterface(ipaddress.IPv4Interface("192.168.0.17/24"), 14, True, "Duplicate")
+        log = Mock()
+        outbound = {}
+        with patch("wd.wd_discovery.bind_interface", side_effect=OSError(10049, "invalid address")):
+            DiscoveryWorker._update_sockets(outbound, [wifi], log)
+        try:
+            self.assertIn(wifi, outbound)
+            self.assertEqual(outbound[wifi].getsockname()[0], "0.0.0.0")
+            self.assertIn("地址冲突", log.emit.call_args.args[0])
         finally:
             for sock in outbound.values():
                 sock.close()

@@ -173,7 +173,7 @@ class DiscoveryWorker(QObject):
         }
 
     @staticmethod
-    def _update_sockets(outbound, links):
+    def _update_sockets(outbound, links, log=None):
         active = {link for link in links if link.usable}
         for link in set(outbound) - active:
             outbound.pop(link).close()
@@ -181,11 +181,21 @@ class DiscoveryWorker(QObject):
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-                bind_interface(sock, link.ip, link.index)
-            except OSError:
+                try:
+                    bind_interface(sock, link.ip, link.index)
+                except OSError:
+                    if not link.index:
+                        raise
+                    # 地址冲突（WSAEADDRNOTAVAIL）时 Windows 拒绝绑定具体 IP，
+                    # 退回任意地址，靠 IP_UNICAST_IF 把广播限制在该网卡出站。
+                    sock.bind(("", 0))
+                    if log is not None:
+                        log.emit(f"{link.ip} 地址冲突，改用网卡 {link.index} 出站发现")
+                outbound[link] = sock
+            except OSError as exc:
                 sock.close()
-                continue
-            outbound[link] = sock
+                if log is not None:
+                    log.emit(f"网卡 {link.ip} 发现通道创建失败：{exc}")
 
     def _run(self):
         port = int(self.config.get("discovery_port", 47381))
@@ -207,7 +217,7 @@ class DiscoveryWorker(QObject):
                 if now >= next_interfaces or self.force_probe:
                     links = read_interfaces()
                     if links is not None:
-                        self._update_sockets(outbound, links)
+                        self._update_sockets(outbound, links, self.log)
                     current = network_status(links if links is not None else list(outbound))
                     if current != status:
                         status = current
