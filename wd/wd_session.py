@@ -1099,6 +1099,14 @@ class ClientHandler:
                 pass
 
     def _recv_loop(self):
+        remote_input = wd_input.SessionInput()
+        try:
+            self._receive_control(remote_input)
+        finally:
+            remote_input.release()
+            self.alive = False
+
+    def _receive_control(self, remote_input):
         while self.alive:
             try:
                 typ, meta, payload = recv_msg(self.sock)
@@ -1112,7 +1120,7 @@ class ClientHandler:
                     else:
                         event = json.loads(payload.decode("utf-8"))
                     if event:
-                        wd_input.inject(event)
+                        remote_input.apply(event)
                 except Exception:
                     pass
             elif typ == "PING":
@@ -1164,9 +1172,6 @@ class ClientHandler:
             elif typ == "DISCONNECT":
                 self.server.revoke_resume(str(meta.get("resume", "")))
                 break
-        self.alive = False
-
-
 class ClientSession(QObject):
     connected = Signal(dict)
     disconnected = Signal(str)
@@ -1261,7 +1266,10 @@ class ClientSession(QObject):
 
     def send_input(self, event: dict):
         blob = wd_input.encode_event(event)
-        if blob:
+        sender = self.sender
+        if blob and self.alive and sender is not None:
+            sender.send_input(blob, reset=event.get("a") == "reset")
+        elif blob:
             self._send("INPUT2", blob, priority=True)
 
     def request_clipboard(self) -> bool:

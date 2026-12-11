@@ -1,0 +1,98 @@
+import socket
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtWidgets import QApplication
+
+from wd import wd_input
+from wd.wd_protocol import MessageSender, recv_msg
+from wd.wd_session import ClientSession
+from wd.wd_ui import RemoteWindow
+
+
+class InputFocusTests(unittest.TestCase):
+    def test_reset_replaces_unsent_input_and_stays_in_order(self):
+        outgoing, incoming = socket.socketpair()
+        with outgoing, incoming:
+            incoming.settimeout(1)
+            sender = MessageSender(outgoing)
+            sender.send_input(b"stale down")
+            sender.send_input(b"stale up")
+            sender.send_input(b"reset", reset=True)
+            sender.send_input(b"new down")
+            sender.send_input(b"new up")
+            sender.start()
+            try:
+                self.assertEqual([recv_msg(incoming)[2] for _ in range(3)],
+                                 [b"reset", b"new down", b"new up"])
+            finally:
+                sender.stop()
+
+    def test_receiver_releases_exact_keys_and_buttons(self):
+        state = wd_input.SessionInput()
+        with (patch.object(wd_input, "key", return_value=1) as key,
+              patch.object(wd_input, "mouse_button", return_value=1) as button):
+            state.apply({"a": "key", "vk": 0xA3, "down": True, "ext": True})
+            state.apply({"a": "key", "vk": 0x41, "down": True})
+            state.apply({"a": "key", "vk": 0x41, "down": False})
+            state.apply({"a": "down", "button": "left"})
+            key.reset_mock()
+            button.reset_mock()
+            state.apply({"a": "reset"})
+            state.release()
+            key.assert_called_once_with(0xA3, False, True)
+            button.assert_called_once_with("left", False)
+
+    def test_minimize_discards_queued_keys_and_releases_forwarded_input(self):
+        class TestGrab:
+            active = False
+
+            def set_active(self, active, window_handle=None):
+                self.active = active
+
+            def owns_foreground(self):
+                return True
+
+            def stop(self):
+                self.active = False
+
+        class TestWindow(RemoteWindow):
+            def _start_key_grab(self):
+                self._grab = TestGrab()
+                self._update_grab_active()
+
+        app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
+        client = ClientSession(None, {"id": "peer"})
+        client.connected_flag = True
+        with patch.object(client, "send_input") as sent:
+            window = TestWindow(client, {"id": "peer"}, None, {"w": 640, "h": 480})
+            try:
+                window.activateWindow()
+                window.view.setFocus()
+                app.processEvents()
+                self.assertTrue(window._accepts_keyboard())
+                self.assertFalse(window._grab.active)
+                window.toggle_fullscreen()
+                app.processEvents()
+                self.assertTrue(window._grab.active)
+                window._handle_remote_key(0x41, True)
+                window._handle_remote_key(0x41, False)
+                self.assertTrue(window._enqueue_key(0x42, True, False))
+                window.showMinimized()
+                app.processEvents()
+                window._drain_keys()
+                self.assertFalse(window._accepts_keyboard())
+                self.assertFalse(window._grab.active)
+                self.assertFalse(window._enqueue_key(0x43, True, False))
+                self.assertEqual([item.args[0] for item in sent.call_args_list], [
+                    {"a": "key", "vk": 0x41, "down": True, "ext": False},
+                    {"a": "key", "vk": 0x41, "down": False, "ext": False},
+                    {"a": "reset"},
+                ])
+                window.showNormal()
+                window.activateWindow()
+                window.view.setFocus()
+                app.processEvents()
+                self.assertTrue(window._accepts_keyboard())
+            finally:
+                window.close()

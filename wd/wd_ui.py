@@ -1,6 +1,7 @@
 """PySide6 主界面：设备发现、配对授权、设置与远程窗口。"""
 import collections
 import os
+import threading
 import time
 
 from PySide6.QtCore import Qt, QEvent, QSize, QRectF, Signal, QTimer, QPropertyAnimation
@@ -459,8 +460,12 @@ class RemoteView(QLabel):
         self.owner.key_release(event)
 
     def focusOutEvent(self, event):
-        self.owner.release_all()
+        self.owner._suspend_input()
         super().focusOutEvent(event)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.owner._update_grab_active()
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -486,14 +491,16 @@ class RemoteWindow(QWidget):
         self.zoom = "fit"
         self._prev_zoom = "fit"
         self.remote_size = (1280, 720)
-        self.pressed_keys = set()
         self._down_vks = set()
+        self._down_buttons = set()
+        self._input_sent = False
         self._key_queue = collections.deque()
+        self._key_lock = threading.Lock()
+        self._queue_keys = False
         self._grab = None
         self._key_timer = QTimer(self)
         self._key_timer.setInterval(8)
         self._key_timer.timeout.connect(self._drain_keys)
-        self._key_timer.start()
         self.reconnect_attempts = 0
         self.reconnect_timer = QTimer(self)
         self.reconnect_timer.setSingleShot(True)
@@ -527,6 +534,7 @@ class RemoteWindow(QWidget):
         win_h = max(600, int(round(remote_h * factor)) + toolbar_h)
         self.resize(win_w, win_h)
         self._build()
+        self.view.setFocus()
         self.zoom_combo.setCurrentIndex({"fit": 0, "width": 1, "one": 2}.get(self.zoom, 0))
         self.client.frame_ready.connect(self.set_frame)
         self.client.stats.connect(self.on_stats)
@@ -543,9 +551,13 @@ class RemoteWindow(QWidget):
         self.set_frame()
 
     def changeEvent(self, event):
-        if event.type() == QEvent.ActivationChange:
-            self._update_grab_active()
         super().changeEvent(event)
+        if event.type() in (QEvent.ActivationChange, QEvent.WindowStateChange):
+            self._update_grab_active()
+
+    def hideEvent(self, event):
+        self._suspend_input()
+        super().hideEvent(event)
 
     def _build(self):
         root = QVBoxLayout(self)
@@ -614,7 +626,7 @@ class RemoteWindow(QWidget):
         free_btn.clicked.connect(self.release_all)
         self.full_btn = QPushButton("全屏")
         self.full_btn.setObjectName("ghost")
-        self.full_btn.setToolTip("全屏后所有按键都发给远端；紧急释放键盘：Ctrl+Alt+Shift+Q")
+        self.full_btn.setToolTip("全屏时系统快捷键发给远端；紧急释放：Ctrl+Alt+Shift+Q")
         self.full_btn.clicked.connect(self.toggle_fullscreen)
         close_btn = QPushButton("断开")
         close_btn.setObjectName("danger")
@@ -769,35 +781,43 @@ class RemoteWindow(QWidget):
         return x / self.canvas.width(), y / self.canvas.height()
 
     def mouse_press(self, event):
+        if not self._accepts_input():
+            return
         self.view.setFocus()
         pos = self.native_pos(event.position().toPoint())
         if not pos:
             return
         nx, ny = pos
-        self.client.send_input({"a": "move", "nx": nx, "ny": ny})
+        self._send_input({"a": "move", "nx": nx, "ny": ny})
         button = {Qt.LeftButton: "left", Qt.RightButton: "right", Qt.MiddleButton: "middle"}.get(event.button())
         if button:
-            self.client.send_input({"a": "down", "button": button})
+            self._down_buttons.add(button)
+            self._send_input({"a": "down", "button": button})
 
     def mouse_release(self, event):
         button = {Qt.LeftButton: "left", Qt.RightButton: "right", Qt.MiddleButton: "middle"}.get(event.button())
-        if button:
-            self.client.send_input({"a": "up", "button": button})
+        if button in self._down_buttons and self._accepts_input():
+            self._down_buttons.discard(button)
+            self._send_input({"a": "up", "button": button})
 
     def mouse_move(self, event):
+        if not self._accepts_input():
+            return
         # 全屏时只有把指针移到屏幕顶部才浮现小胶囊，平时完全让出画面
         if self.isFullScreen() and event.position().y() <= 4:
             self._peek_toolbar()
         pos = self.native_pos(event.position().toPoint())
         if pos:
-            self.client.send_input({"a": "move", "nx": pos[0], "ny": pos[1]})
+            self._send_input({"a": "move", "nx": pos[0], "ny": pos[1]})
 
     def mouse_wheel(self, event):
         delta = event.angleDelta().y()
-        if delta:
-            self.client.send_input({"a": "wheel", "delta": 120 if delta > 0 else -120})
+        if delta and self._accepts_input():
+            self._send_input({"a": "wheel", "delta": 120 if delta > 0 else -120})
 
     def key_press(self, event):
+        if not self._accepts_keyboard():
+            return
         if self._grab is not None and self._grab.active:
             return      # 键盘已由低级钩子接管，避免重复发送
         vk = qt_key_to_vk(event.key(), event.text())
@@ -870,6 +890,8 @@ class RemoteWindow(QWidget):
             super().dropEvent(event)
 
     def key_release(self, event):
+        if not self._accepts_keyboard():
+            return
         if self._grab is not None and self._grab.active:
             return
         vk = qt_key_to_vk(event.key(), event.text())
@@ -877,9 +899,33 @@ class RemoteWindow(QWidget):
             self._handle_remote_key(vk, False)
 
     def release_all(self):
-        self.pressed_keys.clear()
+        self.view.clearFocus()
+        self._suspend_input()
+
+    def _send_input(self, event):
+        self._input_sent = True
+        self.client.send_input(event)
+
+    def _suspend_input(self):
+        if self._grab is not None:
+            self._grab.set_active(False)
+        with self._key_lock:
+            self._queue_keys = False
+            self._key_queue.clear()
+        self._key_timer.stop()
         self._down_vks.clear()
-        self.client.send_input({"a": "reset"})
+        self._down_buttons.clear()
+        if self._input_sent:
+            self._input_sent = False
+            self.client.send_input({"a": "reset"})
+
+    def _accepts_input(self):
+        return (self.isVisible() and not self.isMinimized() and self.isActiveWindow()
+                and self.client.alive and self.client.connected_flag)
+
+    def _accepts_keyboard(self):
+        view = getattr(self, "view", None)
+        return view is not None and view.hasFocus() and self._accepts_input()
 
     # ---- 键盘抓取 -------------------------------------------------------
     def _start_key_grab(self):
@@ -887,34 +933,50 @@ class RemoteWindow(QWidget):
             return
         try:
             from .wd_keyhook import KeyboardGrab
-            self._grab = KeyboardGrab(self._enqueue_key)
-            self._grab.start()
+            grab = KeyboardGrab(self._enqueue_key)
+            if grab.start():
+                self._grab = grab
+            else:
+                grab.stop()
         except Exception:
             self._grab = None
         self._update_grab_active()
 
-    def _enqueue_key(self, vk: int, down: bool, extended: bool):
+    def _enqueue_key(self, vk: int, down: bool, extended: bool) -> bool:
         # 运行在钩子线程：只入队，实际发送在界面线程做
-        self._key_queue.append((vk, down, extended))
+        with self._key_lock:
+            if not self._queue_keys:
+                return False
+            self._key_queue.append((vk, down, extended))
+            return True
 
     def _update_grab_active(self):
+        if not self._accepts_keyboard():
+            self._suspend_input()
+            return
         if self._grab is None:
             return
-        want = (self.isVisible() and not self.isMinimized() and self.isActiveWindow()
-                and self.client is not None)
-        if want == self._grab.active:
+        if not self.isFullScreen():
+            if self._grab.active:
+                self._suspend_input()
             return
-        if not want:
-            self.release_all()
-        self._grab.set_active(want)
+        with self._key_lock:
+            self._queue_keys = True
+        self._grab.set_active(True, int(self.winId()))
+        if not self._key_timer.isActive():
+            self._key_timer.start()
 
     def _drain_keys(self):
-        while self._key_queue:
-            vk, down, ext = self._key_queue.popleft()
+        while self._accepts_keyboard() and self._grab is not None and self._grab.owns_foreground():
+            with self._key_lock:
+                if not self._key_queue:
+                    return
+                vk, down, ext = self._key_queue.popleft()
             self._handle_remote_key(vk, down, ext)
+        self._suspend_input()
 
     def _handle_remote_key(self, vk: int, down: bool, ext: bool = False):
-        if not vk:
+        if not vk or (not down and vk not in self._down_vks):
             return
         ctrl = bool(self._down_vks & {0x11, 0xA2, 0xA3})
         # Ctrl+Alt+Shift+Q：本机保留的"松手"组合，退出全屏并释放键盘
@@ -923,21 +985,17 @@ class RemoteWindow(QWidget):
                 and self._down_vks & {0x10, 0xA0, 0xA1}):
             if self.isFullScreen():
                 self.toggle_fullscreen()
-            if self._grab is not None:
-                self._grab.set_active(False)
             self.release_all()
             return
         if down:
-            if ctrl and vk in (0x43, 0x58):      # Ctrl+C / Ctrl+X
-                self.client.request_clipboard()
-            elif ctrl and vk == 0x56:            # Ctrl+V
+            if ctrl and vk == 0x56:            # Ctrl+V
                 self.client.push_clipboard()
             self._down_vks.add(vk)
-            self.pressed_keys.add(vk)
         else:
             self._down_vks.discard(vk)
-            self.pressed_keys.discard(vk)
-        self.client.send_input({"a": "key", "vk": vk, "down": down, "ext": ext})
+        self._send_input({"a": "key", "vk": vk, "down": down, "ext": ext})
+        if down and ctrl and vk in (0x43, 0x58):  # Ctrl+C / Ctrl+X
+            self.client.request_clipboard()
 
     def _peek_toolbar(self):
         if not self.isFullScreen():
@@ -1024,11 +1082,12 @@ class RemoteWindow(QWidget):
         self.reconnect_timer.stop()
         self.reconnect_attempts = 0
         self.status_overlay.hide()
+        self._update_grab_active()
 
     def _on_disconnected(self, reason):
         if self.sender() is not self.client or not self.isVisible() or self.client.manual:
             return
-        self.release_all()
+        self._suspend_input()
         delay_ms = min(2000 * (2 ** min(self.reconnect_attempts, 4)), 30000)
         self.reconnect_attempts += 1
         self.status_overlay.setText(
@@ -1039,6 +1098,7 @@ class RemoteWindow(QWidget):
         self.reconnect_timer.start(delay_ms)
 
     def bind_client(self, client):
+        self._suspend_input()
         old = self.client
         for signal, slot in (
             (old.frame_ready, self.set_frame), (old.stats, self.on_stats),
@@ -1074,12 +1134,11 @@ class RemoteWindow(QWidget):
 
     def closeEvent(self, event):
         self.reconnect_timer.stop()
-        self._key_timer.stop()
         self._view_timer.stop()
+        self._suspend_input()
         if self._grab is not None:
             self._grab.stop()
             self._grab = None
-        self.release_all()
         self.client.stop()
         super().closeEvent(event)
 

@@ -97,6 +97,7 @@ class MessageSender:
         self.on_error = on_error
         self.max_frames = max(1, int(max_frames))
         self._items = collections.deque()
+        self._priority_items = collections.deque()
         self._cond = threading.Condition()
         self._video_count = 0
         self.alive = True
@@ -113,6 +114,7 @@ class MessageSender:
         with self._cond:
             self.alive = False
             self._items.clear()
+            self._priority_items.clear()
             self._video_count = 0
             self._cond.notify_all()
 
@@ -131,10 +133,21 @@ class MessageSender:
                         break
                 self._video_count += 1
             item = (batch, video)
-            if priority:
-                self._items.appendleft(item)
-            else:
-                self._items.append(item)
+            (self._priority_items if priority else self._items).append(item)
+            self._cond.notify()
+            return True
+
+    def send_input(self, payload: bytes, reset: bool = False) -> bool:
+        with self._cond:
+            if not self.alive:
+                return False
+            if reset:
+                # 丢弃尚未发出的输入。已开始发送的输入会在 reset 之前抵达。
+                self._priority_items = collections.deque(
+                    item for item in self._priority_items
+                    if item[0][0][0] != "INPUT2"
+                )
+            self._priority_items.append(([("INPUT2", payload, {})], False))
             self._cond.notify()
             return True
 
@@ -146,28 +159,29 @@ class MessageSender:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self._cond:
-                if not self._items:
+                if not self._items and not self._priority_items:
                     return True
             time.sleep(0.01)
         return False
 
     def _drop_oldest_video_locked(self) -> bool:
-        for index, (_batch, is_video) in enumerate(self._items):
-            if is_video:
-                del self._items[index]
-                self._video_count -= 1
-                self.dropped_frames += 1
-                return True
+        for queue in (self._items, self._priority_items):
+            for index, (_batch, is_video) in enumerate(queue):
+                if is_video:
+                    del queue[index]
+                    self._video_count -= 1
+                    self.dropped_frames += 1
+                    return True
         return False
 
     def _run(self):
         while True:
             with self._cond:
-                while not self._items and self.alive:
+                while not (self._priority_items or self._items) and self.alive:
                     self._cond.wait(0.5)
                 if not self.alive:
                     return
-                batch, video = self._items.popleft()
+                batch, video = (self._priority_items or self._items).popleft()
                 if video:
                     self._video_count -= 1
             try:

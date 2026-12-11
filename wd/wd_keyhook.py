@@ -1,4 +1,4 @@
-"""低级键盘钩子：远程窗口激活时把按键全部截获，不再漏给本机。
+"""低级键盘钩子：全屏远程窗口在前台时处理系统快捷键。
 
 Windows 的 Win 键、Alt+Tab、Ctrl+Shift+Esc 这类组合由系统直接处理，
 Qt 的 keyPressEvent 根本收不到，所以只能挂 WH_KEYBOARD_LL。
@@ -37,6 +37,9 @@ if _user32:
                                        wintypes.WPARAM, wintypes.LPARAM]
     _user32.CallNextHookEx.restype = ctypes.c_ssize_t
     _user32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
     _user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT,
                                            wintypes.WPARAM, wintypes.LPARAM]
     _kernel32.GetModuleHandleW.restype = ctypes.c_void_p
@@ -47,6 +50,7 @@ class KeyboardGrab:
 
     def __init__(self, on_key):
         self._on_key = on_key
+        self._window_handle = None
         self._active = threading.Event()
         self._thread = None
         self._hook = None
@@ -66,11 +70,18 @@ class KeyboardGrab:
         self._ready.wait(timeout)
         return self._hook is not None
 
-    def set_active(self, active: bool):
+    def set_active(self, active: bool, window_handle=None):
         if active:
+            self._window_handle = window_handle
             self._active.set()
         else:
             self._active.clear()
+
+    def owns_foreground(self):
+        return bool(_user32 and self._window_handle
+                    and _user32.GetForegroundWindow() == self._window_handle
+                    and _user32.IsWindowVisible(self._window_handle)
+                    and not _user32.IsIconic(self._window_handle))
 
     def stop(self):
         self._active.clear()
@@ -90,14 +101,14 @@ class KeyboardGrab:
             module = _kernel32.GetModuleHandleW(None)
 
             def proc(code, wparam, lparam):
-                if code == 0 and self._active.is_set():
+                if code == 0 and self._active.is_set() and self.owns_foreground():
                     try:
                         info = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                         down = wparam in (WM_KEYDOWN, WM_SYSKEYDOWN)
                         if wparam in (WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP):
-                            self._on_key(int(info.vkCode), down,
-                                         bool(info.flags & LLKHF_EXTENDED))
-                            return 1        # 吞掉：本机任何程序都收不到
+                            if self._on_key(int(info.vkCode), down,
+                                            bool(info.flags & LLKHF_EXTENDED)):
+                                return 1
                     except Exception:
                         pass
                 return _user32.CallNextHookEx(None, code, wparam, lparam)

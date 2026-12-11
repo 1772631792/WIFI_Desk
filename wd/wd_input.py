@@ -128,6 +128,40 @@ def inject(event: dict):
     return 0
 
 
+class SessionInput:
+    """记录当前会话按住的键和鼠标键，失焦或断线时按原样释放。"""
+
+    def __init__(self):
+        self.keys = set()
+        self.buttons = set()
+
+    def apply(self, event):
+        action = event.get("a")
+        if action == "reset":
+            self.release()
+            return
+        if not inject(event):
+            return
+        if action == "key":
+            identity = (int(event["vk"]), bool(event.get("ext", False)))
+            if event.get("down", True):
+                self.keys.add(identity)
+            else:
+                self.keys.discard(identity)
+        elif action == "down":
+            self.buttons.add(event["button"])
+        elif action == "up":
+            self.buttons.discard(event["button"])
+
+    def release(self):
+        for vk, extended in self.keys:
+            key(vk, False, extended)
+        for button in self.buttons:
+            mouse_button(button, False)
+        self.keys.clear()
+        self.buttons.clear()
+
+
 def qt_key_to_vk(key: int, text: str = "") -> int:
     from PySide6.QtCore import Qt
     # 字母/数字键：Qt 的键值本身就是 ASCII（Key_A == 0x41）。
