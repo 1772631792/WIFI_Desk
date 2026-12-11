@@ -53,11 +53,15 @@ def _nack_prefix(prefix: bytes) -> bytes:
 
 class MediaTx:
     def __init__(self, peer_ip: str, peer_port: int, key: bytes, nonce_prefix: bytes,
-                 epoch: int = 1, bitrate: int = 8_000_000, sock=None):
+                 epoch: int = 1, bitrate: int = 8_000_000, sock=None, local_ip="0.0.0.0"):
         self.peer = (peer_ip, int(peer_port))
         if sock is None:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.bind(("0.0.0.0", 0))
+            try:
+                sock.bind((local_ip, 0))
+            except OSError:
+                sock.close()
+                raise
         self.sock = sock
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 * 1024 * 1024)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)

@@ -3,15 +3,18 @@ import ipaddress
 import json
 import os
 import random
+import select
 import socket
+import struct
 import subprocess
 import time
+from dataclasses import dataclass
 
 from PySide6.QtCore import QObject, Signal
 
 from .wd_protocol import discovery_datagram, parse_datagram
 
-_WIFI_CACHE = {"at": 0.0, "ips": []}
+_INTERFACE_POLL = 10.0
 
 
 def is_lan_ip(ip: str) -> bool:
@@ -43,94 +46,97 @@ def run_quiet(args, timeout: float = 2.0) -> bytes:
     return subprocess.check_output(args, **kwargs)
 
 
-def _usable_ip(ip: str) -> bool:
-    parts = ip.split(".")
-    if len(parts) != 4:
-        return False
+@dataclass(frozen=True)
+class LanInterface:
+    address: ipaddress.IPv4Interface
+    index: int = 0
+    wifi: bool = False
+    state: str = "Preferred"
+
+    @property
+    def ip(self):
+        return str(self.address.ip)
+
+    @property
+    def usable(self):
+        ip = self.address.ip
+        return (self.state == "Preferred" and not ip.is_link_local and not ip.is_loopback
+                and not ip.is_unspecified)
+
+    @property
+    def broadcast(self):
+        if 0 < self.address.network.prefixlen < 31:
+            return str(self.address.network.broadcast_address)
+        return "255.255.255.255"
+
+
+def read_interfaces():
+    """按网卡索引取物理网卡及其 IPv4，避免使用本地化命令行标题。"""
+    if os.name == "nt":
+        command = """
+        $ErrorActionPreference = 'Stop'
+        $adapters = @{}
+        Get-NetAdapter -Physical | Where-Object Status -eq Up | ForEach-Object {
+            $type = [int]$_.InterfaceType
+            if ($type -in 6, 71) { $adapters[[int]$_.ifIndex] = ($type -eq 71) }
+        }
+        $addresses = @(Get-NetIPAddress -AddressFamily IPv4 | Where-Object {
+            $adapters.ContainsKey([int]$_.InterfaceIndex) -and -not $_.SkipAsSource
+        } | ForEach-Object {
+            @{ip=$_.IPAddress; prefix=[int]$_.PrefixLength; index=[int]$_.InterfaceIndex;
+              wifi=$adapters[[int]$_.InterfaceIndex]; state=[string]$_.AddressState}
+        })
+        ConvertTo-Json -InputObject $addresses -Compress
+        """
+        try:
+            items = json.loads(run_quiet(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command], timeout=5
+            ))
+            return sorted(
+                (LanInterface(ipaddress.IPv4Interface((row["ip"], row["prefix"])),
+                              row["index"], row["wifi"], row["state"]) for row in items),
+                key=lambda link: (not link.wifi, link.index, link.address.ip),
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
     try:
-        a, b = int(parts[0]), int(parts[1])
-    except ValueError:
-        return False
-    if a == 127 or (a == 169 and b == 254):
-        return False
-    if a == 100 and 64 <= b <= 127:  # CGNAT / Tailscale 等虚拟网卡
-        return False
-    return True
-
-
-def wifi_ips():
-    """返回已连接 WiFi 网卡的 IPv4；双网卡时优先走 WiFi。"""
-    if os.name != "nt":
-        return []
-    now = time.monotonic()
-    # netsh 探测要起子进程，缓存久一点：WiFi 地址在会话期间几乎不会变。
-    if now - _WIFI_CACHE["at"] < 30.0:
-        return _WIFI_CACHE["ips"]
-    ips = _probe_wifi_ips()
-    _WIFI_CACHE.update(at=now, ips=ips)
-    return ips
-
-
-def _probe_wifi_ips():
-    import re
-
-    try:
-        info = run_quiet(["netsh", "wlan", "show", "interfaces"]).decode("utf-8", "ignore")
-        if "已连接" not in info and "connected" not in info.lower():
-            return []
-        name = ""
-        for line in info.splitlines():
-            if ":" not in line:
-                continue
-            key, value = line.split(":", 1)
-            if key.strip() in ("名称", "Name"):
-                name = value.strip()
-                break
-        if not name:
-            return []
-        addresses = run_quiet(
-            ["netsh", "interface", "ipv4", "show", "addresses", f"name={name}"]
-        ).decode("utf-8", "ignore")
-        candidates = set(re.findall(r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)", addresses))
-        known = set(local_ips())
-        return sorted(ip for ip in candidates if ip in known)
-    except (OSError, subprocess.SubprocessError):
-        return []
-
-
-def local_ips():
-    ips = set()
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("192.0.2.1", 80))
-        ips.add(s.getsockname()[0])
-        s.close()
+        found = socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
     except OSError:
-        pass
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ip = info[4][0]
-            if _usable_ip(ip):
-                ips.add(ip)
-    except OSError:
-        pass
-    return sorted(ip for ip in ips if _usable_ip(ip))
+        return []
+    return [LanInterface(ipaddress.IPv4Interface((ip, 0)))
+            for ip in sorted({info[4][0] for info in found})]
 
 
-def discovery_ips():
-    """发现使用的本机地址：有 WiFi 就只用 WiFi，否则退回普通局域网地址。"""
-    wifi = wifi_ips()
-    return wifi if wifi else local_ips()
+def bind_interface(sock, ip, index=0, port=0):
+    if os.name == "nt" and index:
+        # Winsock IP_UNICAST_IF 接收网络字节序的 IPv4 接口索引。
+        sock.setsockopt(socket.IPPROTO_IP, 31, struct.pack("!I", index))
+    sock.bind((ip, port))
 
 
-def primary_ip():
-    ips = discovery_ips()
-    return ips[0] if ips else "127.0.0.1"
+def network_status(links):
+    parts = []
+    for wifi, name in ((True, "Wi-Fi"), (False, "网线")):
+        matching = [link for link in links if link.wifi == wifi]
+        active = next((link for link in matching if link.usable), None)
+        conflict = next((link for link in matching if link.state == "Duplicate"), None)
+        if active:
+            parts.append(f"{name} {active.ip}")
+        elif conflict:
+            parts.append(f"{name} {conflict.ip} 地址冲突")
+        elif matching and wifi:
+            parts.append("Wi-Fi 无可用 IPv4")
+    return " · ".join(parts) or "局域网无可用 IPv4"
+
+
+def _path_rank(path):
+    return not path["local_wifi"], not path["remote_wifi"], path["ip"], path["source_ip"]
 
 
 class DiscoveryWorker(QObject):
     device_found = Signal(dict)
     device_lost = Signal(str)
+    network_changed = Signal(str)
     log = Signal(str)
 
     def __init__(self, config, parent=None):
@@ -139,6 +145,7 @@ class DiscoveryWorker(QObject):
         self.running = True
         self.force_probe = False
         self.devices = {}
+        self._paths = {}
         self.thread = None
 
     def probe_now(self):
@@ -151,7 +158,7 @@ class DiscoveryWorker(QObject):
     def stop(self):
         self.running = False
 
-    def _pid(self):
+    def _pid(self, wifi=False):
         return {
             "m": "WFD-DISC", "v": 1,
             "id": self.config.device_id,
@@ -159,89 +166,135 @@ class DiscoveryWorker(QObject):
             "role": self.config.role,
             "port": int(self.config.get("service_port", 47382)),
             "fp": self.config.fingerprint,
-            "caps": {"tile": True, "jpeg": True, "input": True},
+            "caps": {"tile": True, "jpeg": True, "input": True, "wifi": wifi},
         }
 
-    def _targets(self):
-        targets = {"255.255.255.255"}
-        for ip in discovery_ips():
-            parts = ip.split(".")
-            if len(parts) == 4:
-                targets.add(".".join(parts[:3] + ["255"]))
-        return sorted(targets)
+    @staticmethod
+    def _update_sockets(outbound, links):
+        active = {link for link in links if link.usable}
+        for link in set(outbound) - active:
+            outbound.pop(link).close()
+        for link in active - set(outbound):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                bind_interface(sock, link.ip, link.index)
+            except OSError:
+                sock.close()
+                continue
+            outbound[link] = sock
 
     def _run(self):
         port = int(self.config.get("discovery_port", 47381))
-        local = discovery_ips()
-        bind_ip = local[0] if local else ""
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-            sock.bind((bind_ip, port))
+            sock.bind(("", port))
         except OSError as exc:
+            sock.close()
             self.log.emit(f"发现端口 {port} 绑定失败：{exc}")
             return
-        sock.settimeout(0.2)
-        via = "WiFi" if wifi_ips() else "局域网"
-        self.log.emit(f"发现服务已启动（{via}），端口 {port}，本机 {bind_ip or primary_ip()}")
-        next_probe = time.monotonic()
-        while self.running:
-            now = time.monotonic()
-            if now >= next_probe or self.force_probe:
-                self.force_probe = False
-                if self.config.may_control():
-                    packet = discovery_datagram({**self._pid(), "kind": "probe"})
-                    for target in self._targets():
-                        try:
-                            sock.sendto(packet, (target, port))
-                        except OSError:
-                            pass
-                next_probe = now + random.uniform(2.0, 4.0)
-            try:
-                raw, addr = sock.recvfrom(2048)
-            except socket.timeout:
-                self._expire()
-                continue
-            except OSError:
-                break
-            try:
-                obj = parse_datagram(raw)
-            except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
-                continue
-            if not isinstance(obj, dict) or obj.get("id") == self.config.device_id:
-                continue
-            if obj.get("kind") == "probe":
-                if self.config.may_be_controlled() and self.config.get("allow_connection"):
+        self.log.emit(f"发现服务已启动，UDP {port}")
+        outbound = {}
+        status = ""
+        next_probe = next_interfaces = 0.0
+        try:
+            while self.running:
+                now = time.monotonic()
+                if now >= next_interfaces or self.force_probe:
+                    links = read_interfaces()
+                    if links is not None:
+                        self._update_sockets(outbound, links)
+                    current = network_status(links if links is not None else list(outbound))
+                    if current != status:
+                        status = current
+                        self.network_changed.emit(status)
+                        self.log.emit(status)
+                    next_interfaces = time.monotonic() + _INTERFACE_POLL
+                if now >= next_probe or self.force_probe:
+                    self.force_probe = False
+                    if self.config.may_control():
+                        for link, sender in outbound.items():
+                            packet = discovery_datagram({**self._pid(link.wifi), "kind": "probe"})
+                            try:
+                                sender.sendto(packet, (link.broadcast, port))
+                            except OSError:
+                                pass
+                    next_probe = now + random.uniform(2.0, 4.0)
+                sources = {sender: link for link, sender in outbound.items()}
+                ready, _, _ = select.select([sock, *sources], [], [], 0.2)
+                for receiver in ready:
                     try:
-                        sock.sendto(discovery_datagram({**self._pid(), "kind": "reply"}), addr)
+                        raw, addr = receiver.recvfrom(2048)
+                    except OSError:
+                        continue
+                    self._receive(raw, addr, sources.get(receiver), outbound)
+                self._expire({link.ip for link in outbound})
+        finally:
+            sock.close()
+            for sender in outbound.values():
+                sender.close()
+
+    def _receive(self, raw, addr, link, outbound):
+        try:
+            obj = parse_datagram(raw)
+        except ValueError:
+            return
+        if not isinstance(obj, dict) or obj.get("id") == self.config.device_id:
+            return
+        if obj.get("kind") == "probe":
+            if self.config.may_be_controlled() and self.config.get("allow_connection"):
+                peer = ipaddress.IPv4Address(addr[0])
+                for interface, sender in outbound.items():
+                    if peer not in interface.address.network:
+                        continue
+                    try:
+                        sender.sendto(discovery_datagram({**self._pid(interface.wifi), "kind": "reply"}), addr)
                     except OSError:
                         pass
-            elif obj.get("kind") == "reply" and self.config.may_control():
-                info = {
-                    "id": str(obj.get("id", "")),
-                    "name": str(obj.get("name", "未知设备")),
-                    "role": str(obj.get("role", "")),
-                    "ip": addr[0],
-                    "port": int(obj.get("port", 0)),
-                    "fp": str(obj.get("fp", "")),
-                    "caps": obj.get("caps", {}) if isinstance(obj.get("caps"), dict) else {},
-                    "p2p": not is_lan_ip(addr[0]),
-                    "seen": time.monotonic(),
-                }
-                if not info["id"] or not info["port"] or len(info["fp"]) != 64:
-                    continue
-                is_new = info["id"] not in self.devices
-                self.devices[info["id"]] = info
-                self.device_found.emit(dict(info))
-                if is_new:
-                    self.log.emit(f"发现设备 {info['name']} @ {info['ip']}")
-            self._expire()
-        sock.close()
+        elif obj.get("kind") == "reply" and link is not None and self.config.may_control():
+            self._save_path(obj, addr[0], link)
 
-    def _expire(self):
+    def _save_path(self, obj, ip, link):
+        device_id = str(obj.get("id", ""))
+        fp = str(obj.get("fp", ""))
+        port = obj.get("port")
+        if not device_id or not isinstance(port, int) or not 0 < port <= 65535 or len(fp) != 64:
+            return
+        caps = obj.get("caps", {})
+        caps = caps if isinstance(caps, dict) else {}
+        path = {
+            "id": device_id, "name": str(obj.get("name", "未知设备")),
+            "role": str(obj.get("role", "")), "fp": fp, "caps": caps, "p2p": not is_lan_ip(ip),
+            "ip": ip, "port": port,
+            "source_ip": link.ip, "if_index": link.index,
+            "local_wifi": link.wifi, "remote_wifi": caps.get("wifi") is True,
+        }
+        entries = self._paths.setdefault(device_id, {})
+        entries[(ip, port, path["source_ip"])] = (time.monotonic(), path)
+        self._publish(device_id)
+
+    def _publish(self, device_id):
+        paths = sorted((path for _, path in self._paths[device_id].values()), key=_path_rank)
+        if not paths:
+            self._paths.pop(device_id)
+            self.devices.pop(device_id, None)
+            self.device_lost.emit(device_id)
+            return
+        best = paths[0]
+        routes = [{key: path[key] for key in ("ip", "port", "source_ip", "if_index", "local_wifi")}
+                  for path in paths if path["fp"] == best["fp"]]
+        info = {**best, "routes": routes}
+        if info != self.devices.get(device_id):
+            self.devices[device_id] = info
+            self.device_found.emit(info)
+
+    def _expire(self, active_sources):
         now = time.monotonic()
-        dead = [key for key, value in self.devices.items() if now - value.get("seen", 0) > 15]
-        for key in dead:
-            self.devices.pop(key, None)
-            self.device_lost.emit(key)
+        for device_id, paths in list(self._paths.items()):
+            expired = [key for key, (seen, path) in paths.items()
+                       if now - seen > 15 or path["source_ip"] not in active_sources]
+            for key in expired:
+                del paths[key]
+            if expired:
+                self._publish(device_id)

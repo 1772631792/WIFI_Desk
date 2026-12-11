@@ -11,7 +11,7 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QColor, QImage, QPainter
 
 from . import wd_clipboard, wd_config, wd_crypto, wd_input
-from .wd_discovery import is_lan_ip
+from .wd_discovery import bind_interface, is_lan_ip
 from .wd_protocol import MessageSender, recv_msg, send_msg
 
 AUTH_WAIT_SECONDS = 60
@@ -389,7 +389,8 @@ class ClientHandler:
             self.media_epoch = secrets.randbelow(0x7FFFFFFF) + 1
             tx = wd_media.MediaTx(self.addr[0], int(peer_port), key, prefix,
                                   self.media_epoch,
-                                  bitrate=int(self.qos.params.get("bitrate", 8_000_000)))
+                                  bitrate=int(self.qos.params.get("bitrate", 8_000_000)),
+                                  local_ip=self.sock.getsockname()[0])
             tx.start_control(self._on_key_request)
             # 编码器在握手阶段就建好：既能把编码格式告诉主控端，也省掉首帧的选型延迟。
             fps = max(1, int(self.qos.base["fps"]))
@@ -1332,13 +1333,16 @@ class ClientSession(QObject):
             self.latest_frame = None
         return frame
 
-    def _reserve_media_socket(self) -> int:
+    def _reserve_media_socket(self, if_index=0) -> int:
         """先绑定 UDP 端口再报给被控端，避免握手后还要二次协商。"""
+        sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
-            sock.bind(("0.0.0.0", 0))
+            bind_interface(sock, self.sock.getsockname()[0], if_index)
         except OSError as exc:
+            if sock is not None:
+                sock.close()
             self.log.emit(f"UDP 端口预留失败，使用图块通道：{exc}")
             return 0
         self.media_sock = sock
@@ -1433,22 +1437,38 @@ class ClientSession(QObject):
         # 媒体模式下控制消息很少，统计若只挂在 TCP 接收循环上，间隔会被拉长、帧率显示失真。
         self._publish_stats()
 
+    def _connect_peer(self):
+        routes = self.device.get("routes") or [self.device]
+        for attempt, route in enumerate(routes, 1):
+            ip, port = route.get("ip"), int(route.get("port", 0))
+            if not ip or not port:
+                raise ValueError("设备地址无效")
+            source = route.get("source_ip")
+            index = route.get("if_index", 0)
+            timeout = 1.5 if attempt < len(routes) else 5.0
+            if not source:
+                return socket.create_connection((ip, port), timeout=timeout), index
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(timeout)
+                bind_interface(sock, source, index)
+                sock.connect((ip, port))
+                via = "Wi-Fi" if route.get("local_wifi") else "网线" if index else "局域网"
+                self.log.emit(f"连接路径 {via} · {source} → {ip}")
+                return sock, index
+            except OSError as exc:
+                sock.close()
+                if attempt == len(routes) or not self.alive:
+                    raise
+                self.log.emit(f"{source} → {ip} 连接失败，尝试设备的另一条路径：{exc}")
+
     def _run(self):
         try:
             self.state.emit("正在建立加密连接…")
-            ip = self.device.get("ip", "")
-            port = int(self.device.get("port", 0))
-            if not ip or not port:
-                raise ValueError("设备地址无效")
-            self.sock = socket.create_connection((ip, port), timeout=5)
+            self.sock, if_index = self._connect_peer()
             # 手动 P2P 可能填的是域名；媒体通道要用实际解析出的 IP，避免
             # 每个 UDP 包重复解析或走到不同的 CDN/入口。
-            try:
-                peer_ip = self.sock.getpeername()[0]
-                if peer_ip:
-                    ip = peer_ip
-            except OSError:
-                pass
+            ip, port = self.sock.getpeername()[:2]
             if not self.alive:
                 return
             self.sock.settimeout(5.0)
@@ -1477,7 +1497,7 @@ class ClientSession(QObject):
             actual = wd_crypto.fingerprint(self.sock.getpeercert(binary_form=True) or b"")
             if actual != expected:
                 raise ValueError("TLS 服务端证书校验失败")
-            media_port = self._reserve_media_socket()
+            media_port = self._reserve_media_socket(if_index)
             self._send("HELLO", id=self.config.device_id, name=self.config.device_name,
                        fp=self.config.fingerprint, quality=self.quality,
                        media_port=media_port)

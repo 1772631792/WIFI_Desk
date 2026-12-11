@@ -1,8 +1,6 @@
 """PySide6 主界面：设备发现、配对授权、设置与远程窗口。"""
 import collections
 import os
-import subprocess
-import threading
 import time
 
 from PySide6.QtCore import Qt, QEvent, QSize, QRectF, Signal, QTimer, QPropertyAnimation
@@ -14,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import wd_theme
-from .wd_discovery import DiscoveryWorker, primary_ip, run_quiet, is_lan_ip
+from .wd_discovery import DiscoveryWorker, is_lan_ip
 from .wd_input import qt_key_to_vk
 from .wd_session import ClientSession, ServerSession
 
@@ -69,21 +67,6 @@ def normalize_fingerprint(value: str) -> str:
         raise ValueError("指纹应为 64 位十六进制；不知道可以留空")
     return fp
 
-
-
-def network_status() -> str:
-    ip = primary_ip()
-    ssid = ""
-    if os.name == "nt":
-        try:
-            out = run_quiet(["netsh", "wlan", "show", "interfaces"]).decode("utf-8", "ignore")
-            for line in out.splitlines():
-                if "SSID" in line and ":" in line:
-                    ssid = line.split(":", 1)[1].strip()
-                    break
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return f"局域网 · {ip}" + (f" · {ssid}" if ssid and ssid != "N/A" else "")
 
 
 class DragBar(QWidget):
@@ -1095,7 +1078,6 @@ class RemoteWindow(QWidget):
 
 
 class MainWindow(QWidget):
-    network_ready = Signal(str)
 
     def __init__(self, config):
         super().__init__()
@@ -1136,9 +1118,6 @@ class MainWindow(QWidget):
         bar_layout.addStretch(1)
         self.net_label = QLabel("●  局域网检测中…")
         self.net_label.setObjectName("statusOk")
-        self.network_ready.connect(lambda text: self.net_label.setText("●  " + text))
-        threading.Thread(target=lambda: self.network_ready.emit(network_status()),
-                         daemon=True, name="wd-network").start()
         bar_layout.addWidget(self.net_label)
         settings = QPushButton("⚙  设置")
         settings.setObjectName("windowButton")
@@ -1308,6 +1287,7 @@ class MainWindow(QWidget):
         self.allow_button.toggled.connect(self.on_allow_toggled)
         self.discovery.device_found.connect(self.on_device_found)
         self.discovery.device_lost.connect(self.on_device_lost)
+        self.discovery.network_changed.connect(self._show_network)
         self.discovery.log.connect(self.append_log)
         self.server.auth_required.connect(self.on_auth_required)
         self.server.session_started.connect(self.on_session_started)
@@ -1317,6 +1297,9 @@ class MainWindow(QWidget):
 
     def append_log(self, text):
         self.diag_text.append(str(text))
+
+    def _show_network(self, text):
+        self.net_label.setText("●  " + text)
 
     def on_device_found(self, device):
         device = dict(device)
