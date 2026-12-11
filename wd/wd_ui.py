@@ -437,9 +437,15 @@ class RemoteView(QLabel):
         self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
-        # 指到画面里就藏掉本地箭头：远端画面里已经画了它自己的指针，
-        # 两个箭头错位看着很难受。
-        self.setCursor(Qt.BlankCursor)
+        self.setCursor(Qt.ArrowCursor)
+
+    def enterEvent(self, event):
+        self.owner._set_pointer_over_frame(self.owner.native_pos(event.position()) is not None)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.owner._set_pointer_over_frame(False)
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event):
         self.owner.mouse_press(event)
@@ -486,8 +492,11 @@ class RemoteWindow(QWidget):
         self._view_timer.setSingleShot(True)
         self._view_timer.setInterval(0)
         self._view_timer.timeout.connect(self.update_view)
-        self.scale = 1.0
         self.offset = (0, 0)
+        self._shown_size = (0, 0)
+        self._pointer_over_frame = False
+        self._cursor_key = None
+        self._cursor_rect = None
         self.zoom = "fit"
         self._prev_zoom = "fit"
         self.remote_size = (1280, 720)
@@ -554,6 +563,8 @@ class RemoteWindow(QWidget):
         super().changeEvent(event)
         if event.type() in (QEvent.ActivationChange, QEvent.WindowStateChange):
             self._update_grab_active()
+            if hasattr(self, "view"):
+                self._apply_cursor_mode()
         if event.type() == QEvent.WindowStateChange and not self.isMinimized():
             self._schedule_view()
 
@@ -770,23 +781,30 @@ class RemoteWindow(QWidget):
         box = self.view.size()
         shown_w = pix.width() / dpr
         shown_h = pix.height() / dpr
-        self.scale = shown_w / max(1, self.canvas.width())
-        self.offset = ((box.width() - shown_w) / 2.0, (box.height() - shown_h) / 2.0)
+        offset = ((box.width() - shown_w) / 2.0, (box.height() - shown_h) / 2.0)
+        if (shown_w, shown_h) != self._shown_size or offset != self.offset:
+            self._shown_size = (shown_w, shown_h)
+            self.offset = offset
+            self._pointer_over_frame = (self.view.underMouse()
+                                        and self.native_pos(self.view.mapFromGlobal(QCursor.pos())) is not None)
+            self._apply_cursor_mode()
 
     def native_pos(self, pos):
-        if self.canvas.isNull():
+        width, height = self._shown_size
+        if not width or not height:
             return None
-        x = (pos.x() - self.offset[0]) / max(0.001, self.scale)
-        y = (pos.y() - self.offset[1]) / max(0.001, self.scale)
-        if x < 0 or y < 0 or x >= self.canvas.width() or y >= self.canvas.height():
+        x = (pos.x() - self.offset[0]) / width
+        y = (pos.y() - self.offset[1]) / height
+        if not (0 <= x < 1 and 0 <= y < 1):
             return None
-        return x / self.canvas.width(), y / self.canvas.height()
+        return x, y
 
     def mouse_press(self, event):
         if not self._accepts_input():
             return
         self.view.setFocus()
-        pos = self.native_pos(event.position().toPoint())
+        pos = self.native_pos(event.position())
+        self._set_pointer_over_frame(pos is not None)
         if not pos:
             return
         nx, ny = pos
@@ -803,12 +821,13 @@ class RemoteWindow(QWidget):
             self._send_input({"a": "up", "button": button})
 
     def mouse_move(self, event):
+        pos = self.native_pos(event.position())
+        self._set_pointer_over_frame(pos is not None)
         if not self._accepts_input():
             return
         # 全屏时只有把指针移到屏幕顶部才浮现小胶囊，平时完全让出画面
         if self.isFullScreen() and event.position().y() <= 4:
             self._peek_toolbar()
-        pos = self.native_pos(event.position().toPoint())
         if pos:
             self._send_input({"a": "move", "nx": pos[0], "ny": pos[1]})
 
@@ -827,37 +846,50 @@ class RemoteWindow(QWidget):
             self._handle_remote_key(vk, True)
 
     def on_cursor_visible(self, visible: bool):
-        # 有本地指针位图时隐藏系统箭头，避免两个指针叠在一起。
         self._apply_cursor_mode()
 
     def on_cursor_moved(self):
         self._apply_cursor_mode()
-        if not self.canvas.isNull():
-            # 只重绘叠加层，不重新缩放整帧：指针移动不该有额外开销。
-            self.view.update()
+
+    def _set_pointer_over_frame(self, over):
+        if self._pointer_over_frame != over:
+            self._pointer_over_frame = over
+            self._apply_cursor_mode()
 
     def _apply_cursor_mode(self):
-        sprite = getattr(self.client, "cursor_sprite", None)
-        on = bool(getattr(self.client, "cursor_on", False))
-        self.view.setCursor(Qt.BlankCursor if (sprite is not None and on) else Qt.ArrowCursor)
+        local = self._pointer_over_frame and self._accepts_input()
+        sprite = self.client.cursor_sprite if self.client.cursor_on else None
+        kind = self.client.cursor_kind if local and self.client.cursor_on else ""
+        hot = self.client.cursor_hot
+        key = (kind, sprite.cacheKey(), hot) if local and sprite is not None else (kind,)
+        if key != self._cursor_key:
+            self._cursor_key = key
+            if kind == "text":
+                self.view.setCursor(Qt.IBeamCursor)
+            elif local and sprite is not None:
+                self.view.setCursor(QCursor(QPixmap.fromImage(sprite), *hot))
+            else:
+                self.view.setCursor(Qt.ArrowCursor)
+
+        previous, self._cursor_rect = self._cursor_rect, None
+        if not local and sprite is not None and all(self._shown_size) and not self.isMinimized():
+            sx = self._shown_size[0] / self.remote_size[0]
+            sy = self._shown_size[1] / self.remote_size[1]
+            px, py = self.client.cursor_pos
+            self._cursor_rect = QRectF(
+                self.offset[0] + (px - hot[0]) * sx, self.offset[1] + (py - hot[1]) * sy,
+                max(1, sprite.width() * sx), max(1, sprite.height() * sy),
+            )
+        for rect in (previous, self._cursor_rect):
+            if rect is not None:
+                self.view.update(rect.toAlignedRect().adjusted(-1, -1, 1, 1))
 
     def paint_cursor(self, widget):
-        sprite = getattr(self.client, "cursor_sprite", None)
-        if sprite is None or not getattr(self.client, "cursor_on", False):
+        sprite = self.client.cursor_sprite
+        if self._cursor_rect is None or sprite is None:
             return
-        scale = self.scale
-        if scale <= 0:
-            return
-        hot_x, hot_y = getattr(self.client, "cursor_hot", (0, 0))
-        px, py = getattr(self.client, "cursor_pos", (0, 0))
-        width = max(1.0, sprite.width() * scale)
-        height = max(1.0, sprite.height() * scale)
-        x = self.offset[0] + (px - hot_x) * scale
-        y = self.offset[1] + (py - hot_y) * scale
         painter = QPainter(widget)
-        if abs(scale - 1.0) > 0.01:
-            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        painter.drawImage(QRectF(x, y, width, height), sprite)
+        painter.drawImage(self._cursor_rect, sprite)
         painter.end()
 
     def pick_files(self):
@@ -1084,6 +1116,9 @@ class RemoteWindow(QWidget):
         self.reconnect_timer.stop()
         self.reconnect_attempts = 0
         self.status_overlay.hide()
+        if all(self.client.remote_size):
+            self.remote_size = self.client.remote_size
+        self._apply_cursor_mode()
         self._update_grab_active()
 
     def _on_disconnected(self, reason):

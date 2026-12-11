@@ -944,17 +944,15 @@ class ClientHandler:
             if st is None:
                 time.sleep(0.05)
                 continue
-            handle, sprite, hot, pos, visible = st
-            if sprite is not None and handle != last_handle:
-                png = wd_cursor.encode_png(sprite)
-                if png:
-                    self._send("CURSOR_IMG", png, priority=True,
-                               w=int(sprite.shape[1]), h=int(sprite.shape[0]),
-                               hx=int(hot[0]), hy=int(hot[1]))
+            handle, sprite, hot, pos, visible, kind = st
+            if visible and handle != last_handle:
+                png = wd_cursor.encode_png(sprite) if sprite is not None else b""
+                if self._send("CURSOR_IMG", png, priority=True, kind=kind,
+                              hx=int(hot[0]), hy=int(hot[1])):
                     last_handle = handle
             if pos != last_pos or visible != last_vis:
                 self._send("CURSOR_POS", priority=True,
-                           x=int(pos[0]), y=int(pos[1]), vis=bool(visible and sprite is not None))
+                           x=int(pos[0]), y=int(pos[1]), vis=visible)
             last_pos, last_vis = pos, visible
             time.sleep(CURSOR_INTERVAL)
 
@@ -1227,6 +1225,7 @@ class ClientSession(QObject):
         self.stream_size = (0, 0)
         # 指针由主控端本地绘制：形状来自被控端的 CURSOR_IMG，位置来自 CURSOR_POS
         self.cursor_sprite = None
+        self.cursor_kind = ""
         self.cursor_hot = (0, 0)
         self.cursor_pos = (0, 0)
         self.cursor_on = False
@@ -1664,6 +1663,7 @@ class ClientSession(QObject):
             elif typ == "CURSOR_IMG":
                 img = QImage.fromData(payload)
                 self.cursor_sprite = None if img.isNull() else img
+                self.cursor_kind = str(meta.get("kind", ""))
                 try:
                     self.cursor_hot = (int(meta.get("hx", 0) or 0),
                                        int(meta.get("hy", 0) or 0))

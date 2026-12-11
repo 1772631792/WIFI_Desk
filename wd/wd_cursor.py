@@ -46,10 +46,14 @@ class BITMAPINFOHEADER(ctypes.Structure):
 
 
 _cache = {"handle": None, "sprite": None, "hot": (0, 0), "at": 0.0}
+_text_cursor = None
 
 if _user32 and _gdi32:
     _HANDLE = ctypes.c_void_p
     _user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
+    _user32.LoadCursorW.argtypes = [_HANDLE, _HANDLE]
+    _user32.LoadCursorW.restype = _HANDLE
+    _text_cursor = _user32.LoadCursorW(None, 32513)  # IDC_IBEAM
     _user32.GetIconInfo.argtypes = [_HANDLE, ctypes.POINTER(ICONINFO)]
     _user32.GetDC.argtypes = [_HANDLE]
     _user32.GetDC.restype = _HANDLE
@@ -137,17 +141,8 @@ def _read_sprite(handle):
         on_white = _draw_on(handle, width, height, 255)
         if on_white is None:
             return None
-        black = on_black[:, :, :3].astype(np.int16)
-        white = on_white[:, :, :3].astype(np.int16)
-        # 背景可见的地方两次绘制结果不同 → 该处透明
-        alpha = np.clip(255 - (white - black).max(axis=2), 0, 255).astype(np.uint8)
-        sprite = np.zeros((height, width, 4), dtype=np.uint8)
-        sprite[:, :, 3] = alpha
-        opaque = alpha > 0
-        if opaque.any():
-            value = on_black[:, :, :3].astype(np.float32) * 255.0 / np.maximum(alpha, 1)[..., None]
-            sprite[:, :, :3] = np.clip(value, 0, 255).astype(np.uint8)
-        if not opaque.any():
+        sprite = _sprite_from_backgrounds(on_black, on_white)
+        if not sprite[:, :, 3].any():
             return None
         return sprite, (int(info.xHotspot), int(info.yHotspot))
     finally:
@@ -155,6 +150,28 @@ def _read_sprite(handle):
             _gdi32.DeleteObject(info.hbmColor)
         if info.hbmMask:
             _gdi32.DeleteObject(info.hbmMask)
+
+
+def _sprite_from_backgrounds(on_black, on_white):
+    black = on_black[:, :, :3].astype(np.int16)
+    white = on_white[:, :, :3].astype(np.int16)
+    difference = white - black
+    alpha = np.clip(255 - difference.max(axis=2), 0, 255).astype(np.uint8)
+    sprite = np.zeros_like(on_black)
+    sprite[:, :, 3] = alpha
+    colors = black * (255.0 / np.maximum(alpha, 1)[..., None])
+    sprite[:, :, :3] = np.clip(colors, 0, 255).astype(np.uint8)
+
+    # 单色 I 形光标可能使用 XOR 反色，PNG 无法表达这种混合。
+    # 用黑色笔画和白色描边替代，避免在白色输入框中变成白色。
+    inverted = (difference.min(axis=2) < 0)
+    if inverted.any():
+        border = np.pad(inverted, 1)
+        neighbors = (border[1:-1, :-2] | border[1:-1, 2:]
+                     | border[:-2, 1:-1] | border[2:, 1:-1])
+        sprite[neighbors & (alpha == 0)] = (255, 255, 255, 255)
+        sprite[inverted] = (0, 0, 0, 255)
+    return sprite
 
 
 def _sprite_cached(handle):
@@ -171,7 +188,7 @@ def _sprite_cached(handle):
 
 
 def state():
-    """给主控端用的指针状态：返回 (handle, sprite, hotspot, pos, visible)。
+    """给主控端用的指针状态：返回 (handle, sprite, hotspot, pos, visible, kind)。
 
     sprite 是 BGRA 数组（读不到时为 None），pos 为屏幕坐标。主控端据此在本机
     按原生分辨率画指针，不再把指针混进画面里被缩放/压缩糊掉。
@@ -186,11 +203,12 @@ def state():
     visible = bool(info.flags & CURSOR_SHOWING)
     handle = int(info.hCursor or 0)
     if not visible or not handle:
-        return handle, None, (0, 0), point, False
+        return handle, None, (0, 0), point, False, ""
+    kind = "text" if handle == _text_cursor else ""
     parsed = _sprite_cached(handle)
     if parsed is None:
-        return handle, None, (0, 0), point, True
-    return handle, parsed[0], parsed[1], point, True
+        return handle, None, (0, 0), point, True, kind
+    return handle, parsed[0], parsed[1], point, True, kind
 
 
 def encode_png(sprite) -> bytes:
