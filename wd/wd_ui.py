@@ -21,11 +21,11 @@ from .wd_session import ClientSession, ServerSession
 QUALITY_PRESETS = ["auto", "office", "sharp", "clarity", "qhd60", "pixel", "latency", "power"]
 QUALITY_LABELS = ["自动", "清晰办公", "超清", "清晰优先", "1080P 超清", "无损文字", "流畅 60（低画质）", "节能"]
 QUALITY_TIPS = [
-    "默认：静止逐像素无损，运动自动视频压缩",
+    "原分辨率 4:4:4，目标 60 FPS；负载较高时优先保清晰度",
     "文字/网页/代码，码率中等",
     "高码率、低 CRF，适合图片和设计稿",
     "运动也使用软件 4:4:4，文字最清晰；CPU 占用更高",
-    "固定 1080p、60 FPS、高码率视频；稳定不来回切清晰度",
+    "最高 1920×1080，目标 60 FPS，高码率视频",
     "RGB 图块通道，静止逐像素无损",
     "60 FPS 优先，运动画质较低",
     "低码率、低帧率，适合弱网/老机器",
@@ -395,20 +395,13 @@ except Exception:  # pragma: no cover
     np = None
 
 
-def _display_pixmap(img: QImage, logical: QSize, dpr: float,
-                    sharpen: bool = True, fast: bool = False) -> QPixmap:
-    """把解码帧缩放到显示尺寸。
-
-    远程画面被缩小显示时，H.264 解码本身偏软，再叠一次双线性重采样，
-    小字边缘就被抹平了——看起来就是"糊"。质量模式用 Lanczos 缩放保留
-    高频细节，再补一档轻度锐化；fast 模式用双线性并跳过锐化，把 UI 线程
-    的时间留给输入和重绘。
-    """
+def _display_pixmap(img: QImage, logical: QSize, dpr: float, native: bool = False) -> QPixmap:
+    """按物理像素缩放，固定缩放算法以维持文字边缘的一致性。"""
     if logical.width() <= 0 or logical.height() <= 0:
         return QPixmap.fromImage(img)
     target = QSize(max(1, int(round(logical.width() * dpr))),
                    max(1, int(round(logical.height() * dpr))))
-    if target.width() == img.width() and target.height() == img.height():
+    if native or target == img.size():
         pix = QPixmap.fromImage(img)
         pix.setDevicePixelRatio(dpr)
         return pix
@@ -419,27 +412,15 @@ def _display_pixmap(img: QImage, logical: QSize, dpr: float,
             rows = np.frombuffer(img.constBits(), dtype=np.uint8).reshape(
                 img.height(), img.bytesPerLine())
             src = rows[:, : img.width() * 3].reshape(img.height(), img.width(), 3)
-            interp = cv2.INTER_LINEAR if fast else cv2.INTER_LANCZOS4
-            # 2K/4K 缩到窗口时缩小比例很大，线性缩放会把小字直接抹软；
-            # 这种情况下即使 60 FPS 也用 Lanczos，只省掉后面的锐化。
-            scale_ratio = target.width() / max(1, img.width())
-            if fast and scale_ratio < 0.6:
-                interp = cv2.INTER_LANCZOS4
+            interp = cv2.INTER_AREA if target.width() * 2 < img.width() else cv2.INTER_CUBIC
             small = cv2.resize(src, (target.width(), target.height()), interpolation=interp)
-            if sharpen and not fast:
-                amount = min(0.5, 0.15 + 0.5 * (1.0 - target.width() / max(1, img.width())))
-                if amount > 0.05:
-                    blur = cv2.GaussianBlur(small, (0, 0), 0.8)
-                    small = cv2.addWeighted(small, 1.0 + amount, blur, -amount, 0)
             view = QImage(small.data, target.width(), target.height(),
                           target.width() * 3, QImage.Format_RGB888)
             pix = QPixmap.fromImage(view)
         except Exception:
             pix = None
     if pix is None:
-        pix = QPixmap.fromImage(
-            img.scaled(target, Qt.IgnoreAspectRatio,
-                       Qt.FastTransformation if fast else Qt.SmoothTransformation))
+        pix = QPixmap.fromImage(img.scaled(target, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
     # 标明物理像素比，避免系统再做一次放大（高 DPI 下这是最常见的发糊原因）。
     pix.setDevicePixelRatio(dpr)
     return pix
@@ -505,7 +486,6 @@ class RemoteWindow(QWidget):
         self.device = device
         self.config = config
         self.canvas = QImage()
-        self._last_view_at = 0.0
         self._in_view = False
         self._view_timer = QTimer(self)
         self._view_timer.setSingleShot(True)
@@ -764,7 +744,7 @@ class RemoteWindow(QWidget):
             return
         dpr = max(1.0, self.view.devicePixelRatioF())
         if self.zoom == "one":
-            logical = self.canvas.size()
+            logical = self.canvas.size() / dpr
         elif self.zoom == "width":
             # 用固定的可用宽度算比例，不看滚动条当前是否显示：否则"缩放→出滚动条→
             # 视口变小→再缩放"会来回触发，表现就是窗口一改大小就卡住。
@@ -781,13 +761,7 @@ class RemoteWindow(QWidget):
         want = area if self.zoom == "fit" else logical
         if self.view.size() != want:
             self.view.setFixedSize(want)
-        now = time.perf_counter()
-        interval = now - self._last_view_at
-        self._last_view_at = now
-        # 高刷/高负载时用线性缩放并跳过锐化：画面在动时流畅比边缘更重要，
-        # 也避免 OpenCV 的面积缩放和 GaussianBlur 占满 UI 线程。
-        fast = interval < 0.022
-        pix = _display_pixmap(self.canvas, logical, dpr, sharpen=not fast, fast=fast)
+        pix = _display_pixmap(self.canvas, logical, dpr, native=self.zoom == "one")
         self.view.setPixmap(pix)
         box = self.view.size()
         shown_w = pix.width() / dpr

@@ -20,13 +20,12 @@ RESUME_TTL = 120.0
 TILES_PER_MESSAGE = 128  # 留在现有协议的 8 KiB 消息头限制内
 MEDIA_GRACE = 5.0        # 首帧送达前允许的协商时间
 MEDIA_ACK_TIMEOUT = 3.0  # 超过该时长没有媒体确认就回退图块
-# 画面停下多久后补一张无损帧：所有画质档位静止时都能回到"字是实的"状态。
-REFINE_IDLE = 0.15
+# 仅混合档在连续静止后恢复无损图块。
+REFINE_IDLE = 0.45
 CURSOR_INTERVAL = 0.012   # 指针位置查询间隔（约 80Hz，只发变化）
 # 无损档的静止/运动切换阈值（按变化面积占比）：大范围变化交给视频保帧率，
 # 回落后补一张无损全帧把文字重新变实。
 HYBRID_MOTION = 0.45
-HYBRID_STATIC = 0.10
 FILE_CHUNK_SIZE = 128 * 1024
 FILE_WINDOW = 2 * 1024 * 1024    # 发送队列最多积压 2MB，避免大文件把内存顶爆
 FILE_MAX_BYTES = 8 * 1024 ** 3
@@ -245,8 +244,8 @@ class ClientHandler:
         self._grab_black = False
         self._grab_backend = ""
         self._grab_backend_error = ""
-        self._refine_pending = False
-        self._last_sent_at = 0.0
+        self._frame_ready = threading.Event()
+        self._refresh = threading.Event()
         self.media_lost = 0
         self.media_err = 0
         self.media_frames = 0
@@ -254,10 +253,11 @@ class ClientHandler:
         self._media_frames_last = 0
         # 编码吃力时优先降帧率而不是降分辨率：糊了比掉几帧更难受。
         self.fps_cap = 0        # 0 = 跟随预设，运行时按实测负载下调
-        self.encode_scale = 1.0
         self.encode_fast = False
         self.enc_ema = 0.0
+        self.send_ema = 0.0
         self.grab_ema = 0.0
+        self._stream_preset = None
         self._slow_streak = 0
         self._fast_streak = 0
 
@@ -302,12 +302,14 @@ class ClientHandler:
         self.capture.set_preset(preset)
         self.qos.set_preset(preset)
         self.capture.params = self.qos.params
+        self._refresh.set()
+        self._frame_ready.set()
         want_tiles = bool(self.capture.params.get("hybrid", False))
-        if want_tiles and not self.tile_mode:
+        if want_tiles:
             # 切到混合档：停发视频帧，图块通道先补一张完整画面。
             # 视频通道不拆，切回其它档位能立刻恢复，不用重新协商。
             self.tile_mode = True
-            self.capture.prev = None
+            self.hybrid_video = False
         elif not want_tiles and self.tile_mode:
             self.tile_mode = False
             self.hybrid_video = False
@@ -330,6 +332,7 @@ class ClientHandler:
         self.media_ok = False
         self.codec_name = ""
         self.enc_ema = 0.0
+        self.send_ema = 0.0
         self._slow_streak = self._fast_streak = 0
         self._media_frames_last = self.media_frames
         self._media_bad_last = self.media_lost + self.media_err
@@ -339,34 +342,46 @@ class ClientHandler:
         self._release_media()
         if not was_on:
             return
+        with self.capture_lock:
+            self.capture.prev = None
+            self.hybrid_video = False
+        self._refresh.set()
+        self._frame_ready.set()
         if self.alive:
             self._send("MEDIA_OFF", reason=reason, priority=True)
             self.server.log.emit(f"已回退图块通道：{reason}")
 
     def _media_alive(self) -> bool:
-        if not self.media_ok or not self.media_tx:
+        tx = self.media_tx
+        if not self.media_ok or not tx:
             return False
         now = time.monotonic()
+        if not tx.sent_frames:
+            return True
         if not self.media_acked_once:
-            return now - self.media_started <= MEDIA_GRACE
+            if now - self.media_started > MEDIA_GRACE:
+                self._media_off("对端未收到视频首帧")
+                return False
+            return True
         if now - self.media_acked > MEDIA_ACK_TIMEOUT:
             self._media_off("视频通道超时无确认")
             return False
         return True
 
-    def _encode_size(self, width: int, height: int, scale: float = 1.0):
-        """按档位的 max_width/max_height 限制编码分辨率，同时保证偶数宽高。"""
+    def _encode_size(self, width: int, height: int):
+        """按档位限制编码尺寸，4:2:0 的宽高需要为偶数。"""
         max_w = int(self.qos.params.get("max_width", 0) or 0)
         max_h = int(self.qos.params.get("max_height", 0) or 0)
-        if max_w > 0 and max_h > 0:
-            scale = min(scale, max_w / max(1, width), max_h / max(1, height))
-        return (max(2, int(width * scale) // 2 * 2),
-                max(2, int(height * scale) // 2 * 2))
+        scale = min(1.0, max_w / width, max_h / height) if max_w and max_h else 1.0
+        align = 1 if self.qos.params.get("chroma") == "444" else 2
+        return (max(align, int(width * scale) // align * align),
+                max(align, int(height * scale) // align * align))
 
-    def _start_media(self, peer_port: int, size) -> dict:
+    def _start_media(self, peer_port: int, size, sample=None) -> dict:
         """在 TLS 已认证的信道上分发一次性媒体密钥，之后视频走加密 UDP。"""
         if int(peer_port) <= 0:
             return {}
+        tx = None
         try:
             from . import wd_codec, wd_media
             key = secrets.token_bytes(16)
@@ -377,23 +392,18 @@ class ClientHandler:
                                   bitrate=int(self.qos.params.get("bitrate", 8_000_000)))
             tx.start_control(self._on_key_request)
             # 编码器在握手阶段就建好：既能把编码格式告诉主控端，也省掉首帧的选型延迟。
-            fps = max(1, int(self.qos.params["fps"]))
+            fps = max(1, int(self.qos.base["fps"]))
             bitrate = int(self.qos.params["bitrate"])
             crf = int(self.qos.params.get("crf", 20))
             chroma = str(self.qos.params.get("chroma", "420"))
             codec_hint = str(self.qos.params.get("codec", "") or "")
             ew, eh = self._encode_size(size[1], size[0])
             family = str(self.server.config.get("codec", "auto") or "auto").lower()
-            sample = None
-            try:
-                sample = self.capture.grab()      # 用真实画面做选型基准，避免低估复杂内容
-            except Exception:
-                sample = None
             # 选型要逐个实测编码器，QSV 光建会话就要 0.8~0.9 秒，全跑一遍 2 秒多。
             # 记住上次选中的编码器，重连直接用它，避免每次连上都先卡两秒。
             cached = codec_hint or str(self.server.config.get("encoder", "") or "")
             encoder = None
-            if cached:
+            if cached and (codec_hint or family == "auto" or wd_codec.family_of(cached) == family):
                 try:
                     encoder = wd_codec.H264Encoder(ew, eh, fps, bitrate, crf=crf,
                                                    codec=cached, family=family,
@@ -413,6 +423,8 @@ class ClientHandler:
                                f"{chroma_label}")
             self.server.log.emit(f"视频编码：{self.codec_name} {ew}x{eh}@{fps}（{encoder.family}）")
         except Exception as exc:
+            if tx is not None:
+                tx.close()
             self.server.log.emit(f"视频通道启动失败：{type(exc).__name__}: {exc}")
             return {}
         self.media_tx = tx
@@ -427,6 +439,8 @@ class ClientHandler:
         encoder = self.encoder
         if encoder:
             encoder.request_keyframe()
+            self._refresh.set()
+            self._frame_ready.set()
 
     def _reply_clipboard(self):
         # 对端按下 Ctrl+C 后，被控端的应用程序写入剪贴板是异步的：分几次重读。
@@ -444,21 +458,20 @@ class ClientHandler:
 
     def _send_video(self, screen, cur) -> bool:
         with self.capture_lock:
-            fps = max(1, int(self.qos.params["fps"]))
+            fps = max(1, int(self.qos.base["fps"]))
             bitrate = int(self.qos.params["bitrate"])
             crf = int(self.qos.params.get("crf", 20))
             chroma = str(self.qos.params.get("chroma", "420"))
-        # 偶数宽高：H.264 4:2:0 编码要求，缩放后也要满足。
-        # 混合档只有运动段走视频；静态图块仍是原分辨率。
-        scale = self.encode_scale if (not self.tile_mode or self.hybrid_video) else 1.0
-        ew, eh = self._encode_size(cur.shape[1], cur.shape[0], scale)
+            codec_hint = str(self.qos.params.get("codec", "") or "")
+            ew, eh = self._encode_size(cur.shape[1], cur.shape[0])
+        codec_hint = self.force_codec or codec_hint
         try:
             stale = (self.encoder is None
                      or self.encoder.width != ew
                      or self.encoder.height != eh
-                     or abs(self.encoder.fps - fps) >= 5
+                     or self.encoder.fps != fps
                      or self.encoder.chroma != chroma
-                     or self.encoder.fast != self.encode_fast)
+                     or (not self.encoder.hardware and self.encoder.fast != self.encode_fast))
             if stale:
                 old, self.encoder = self.encoder, None
                 previous = self.family
@@ -467,7 +480,7 @@ class ClientHandler:
                 from . import wd_codec
                 # 重建时沿用已选定的编码器，不再重新跑基准（那会卡住画面几百毫秒）。
                 encoder = wd_codec.H264Encoder(
-                    ew, eh, fps, bitrate, codec=self.force_codec or (old.name if old else ""),
+                    ew, eh, fps, bitrate, codec=codec_hint or (old.name if old else ""),
                     crf=crf, family=self.family, fast=self.encode_fast, chroma=chroma)
                 self.encoder = encoder
                 self.family = encoder.family
@@ -479,9 +492,7 @@ class ClientHandler:
                                    f"{'(硬件)' if encoder.hardware else '(软件)'}"
                                    f"{chroma_label}")
                 self.server.log.emit(
-                    f"视频编码：{self.codec_name} {ew}x{eh}@{self._effective_fps()}"
-                    + ("" if self.encode_scale >= 1.0 else
-                       f"（原画面 {cur.shape[1]}x{cur.shape[0]}，编码降分辨率）"))
+                    f"视频编码：{self.codec_name} {ew}x{eh}@{self._effective_fps()}")
             encoder = self.encoder
             if encoder is None:
                 return True
@@ -491,6 +502,8 @@ class ClientHandler:
                 encoder.set_quality(crf, bitrate)
             started = time.perf_counter()
             encoded = encoder.encode(cur)
+            if encoded is None:
+                raise RuntimeError("编码器仍在缓存画面")
             spent = (time.perf_counter() - started) * 1000.0
             self.enc_ema = spent if self.enc_ema <= 0 else self.enc_ema * 0.8 + spent * 0.2
         except Exception as exc:
@@ -504,22 +517,27 @@ class ClientHandler:
                 except Exception:
                     pass
                 self.server.log.emit(f"硬件编码异常，改用软件编码：{exc}")
+                self._refresh.set()
+                self._frame_ready.set()
                 return True
             self._media_off(f"编码失败：{type(exc).__name__}: {exc}")
-            return True
-        if encoded is None:
             return True
         self.media_frame_id = (self.media_frame_id + 1) & 0xFFFFFFFF
         tx = self.media_tx
         if tx is None:
             return True
         try:
+            if not tx.sent_frames:
+                self.media_started = time.monotonic()
+            started = time.perf_counter()
             tx.send(encoded.data, keyframe=encoded.keyframe,
                     frame_id=self.media_frame_id,
                     cursor=getattr(screen, "cursor_visible", True))
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             self._media_off(f"视频发送失败：{exc}")
             return True
+        spent = (time.perf_counter() - started) * 1000.0
+        self.send_ema = spent if self.send_ema <= 0 else self.send_ema * 0.8 + spent * 0.2
         encoder = self.encoder
         if encoder is not None:
             self.mode = f"H.{265 if encoder.family == 'hevc' else 264}·{encoder.name}"
@@ -532,24 +550,15 @@ class ClientHandler:
         with self.capture_lock:
             params = screen.params
             full_frame = screen.prev is None or screen.prev.shape != cur.shape
+            if self.tile_mode and self.media_ok and self.hybrid_video and not full_frame:
+                return True, jpeg_active, True
             tiles, ratio = screen.diff(cur)
             force_full = False
-            if self.tile_mode and self.media_ok and not full_frame:
-                # 静止/运动混合：画面大范围变化（滚动、播放）时交给 H.264 保帧率，
-                # 停下来以后再补一张无损全帧，文字重新变实。带迟滞，避免来回切。
-                if self.hybrid_video:
-                    if ratio <= HYBRID_STATIC:
-                        self.hybrid_video = False
-                        self.capture.prev = None
-                        tiles, ratio = screen.snapshot(cur), 1.0
-                        force_full = True
-                    else:
-                        want_video = True
-                        tiles = []
-                elif ratio >= HYBRID_MOTION:
-                    self.hybrid_video = True
-                    want_video = True
-                    tiles = []
+            if self.tile_mode and self.media_ok and not full_frame and ratio >= HYBRID_MOTION:
+                self.hybrid_video = True
+                if self.encoder:
+                    self.encoder.request_keyframe()
+                want_video = True
             # 强制整帧时（从视频切回无损）不要用 JPEG，否则刚变实的文字又被压一遍。
             use_jpeg = (not full_frame and not force_full
                         and ratio >= params["dynamic_ratio"])
@@ -568,6 +577,7 @@ class ClientHandler:
             self.seq = (self.seq + 1) & 0xFFFFFFFF
             messages.append(("FRAME_JPEG", jpeg, {
                 "w": cur.shape[1], "h": cur.shape[0], "epoch": self.epoch,
+                "after_media": self.media_frame_id,
                 "seq": self.seq, "mode": "JPEG兼容",
                 "qos": round(self.qos.level, 2), "qf": int(self.qos.params["quality"]),
             }))
@@ -580,6 +590,7 @@ class ClientHandler:
                 self.seq = (self.seq + 1) & 0xFFFFFFFF
                 messages.append(("FRAME_TILES", blob, {
                     "tiles": meta, "w": cur.shape[1], "h": cur.shape[0],
+                    "after_media": self.media_frame_id,
                     "epoch": self.epoch, "seq": self.seq, "mode": "TILE无损",
                     "full": bool(full_frame or force_full),
                     "qos": round(self.qos.level, 2), "qf": int(self.qos.params["quality"]),
@@ -606,7 +617,7 @@ class ClientHandler:
         self.last_dropped = dropped_total
         pending = self.sender.pending_frames() if self.sender else 0
         loss = None
-        if self.media_ok:
+        if self.media_ok and (not self.tile_mode or self.hybrid_video):
             bad_total = self.media_lost + self.media_err
             lost_delta = max(0, bad_total - self._media_bad_last)
             self._media_bad_last = bad_total
@@ -620,11 +631,11 @@ class ClientHandler:
         with self.capture_lock:
             self.qos.observe(self.peer_rtt, pending=pending, dropped=dropped_delta, loss=loss)
             target = int(self.qos.params["bitrate"])
-        if (self.media_ok and self.encoder is not None and self.enc_ema > 0
+        if (self.frames > 1 and self.media_ok and self.encoder is not None and self.enc_ema > 0
                 and (not self.tile_mode or self.hybrid_video)):
             base_fps = max(15, int(self.qos.params.get("fps", 30)))
-            budget = 1000.0 / max(1, self._effective_fps())
-            load = self.enc_ema + self.grab_ema
+            budget = 1000.0 / self._effective_fps()
+            load = max(self.enc_ema + self.send_ema, self.grab_ema)
             if load > budget * 0.9:
                 self._slow_streak += 1
                 self._fast_streak = 0
@@ -635,7 +646,7 @@ class ClientHandler:
                 self._slow_streak = self._fast_streak = 0
             if self._slow_streak >= 2:
                 if self.family == "hevc" and not self.force_codec:
-                    # 先退回更快的 H.264 保住分辨率；不行再考虑降分辨率。
+                    # 先用 H.264 降低编码负载，保持分辨率。
                     self.force_codec = "libx264"
                     old, self.encoder = self.encoder, None
                     if old:
@@ -652,7 +663,7 @@ class ClientHandler:
                     self._slow_streak = 0
                     self.server.log.emit(
                         f"编码跟不上，帧率上限 {current} → {self.fps_cap} FPS（保持分辨率）")
-                elif not self.encode_fast:
+                elif not self.encode_fast and not self.encoder.hardware:
                     # 换更快的编码预设，画质略降但分辨率不变，比放大 540p 清楚得多。
                     self.encode_fast = True
                     old, self.encoder = self.encoder, None
@@ -663,23 +674,19 @@ class ClientHandler:
                             pass
                     self._slow_streak = 0
                     self.server.log.emit("编码跟不上帧率，改用更快预设（保持分辨率）")
-                elif self.encode_scale > 0.5:
-                    self.encode_scale = max(0.5, self.encode_scale - 0.25)
+                elif self._effective_fps() > 15:
+                    self.fps_cap = max(15, self._effective_fps() - 5)
                     self._slow_streak = 0
                     self.server.log.emit(
-                        f"采集+编码 {load:.0f}ms 偏高，编码分辨率降到 {int(self.encode_scale * 100)}%（画面由主控端放大）")
+                        f"画面处理耗时 {load:.0f}ms，帧率上限降到 {self.fps_cap} FPS（保持分辨率）")
             elif self._fast_streak >= 8:
                 if self.fps_cap and self.fps_cap < base_fps:
                     self.fps_cap = min(base_fps, self.fps_cap + 5)
                     self._fast_streak = 0
                     self.server.log.emit(f"余量充足，帧率上限回到 {self.fps_cap} FPS")
-                elif self.encode_scale < 1.0:
-                    self.encode_scale = min(1.0, self.encode_scale + 0.25)
-                    self._fast_streak = 0
-                    self.server.log.emit(
-                        f"采集+编码余量充足，编码分辨率恢复到 {int(self.encode_scale * 100)}%")
-        if self.media_tx:
-            self.media_tx.set_bitrate(target)
+        tx = self.media_tx
+        if tx:
+            tx.set_bitrate(target)
         self.server.stats.emit({
             "mode": self.mode,
             "fps": round(self.frames / elapsed, 1),
@@ -695,7 +702,6 @@ class ClientHandler:
             "bitrate": int(target),
             "enc": round(self.enc_ema, 1),
             "cap": round(self.grab_ema, 1),
-            "scale": int(self.encode_scale * 100),
             "loss": round((loss or 0.0) * 100, 1),
         })
         self.frames = 0
@@ -768,13 +774,25 @@ class ClientHandler:
             self.server.config.remember(client_id, name, actual, auto=auto)
             # 复用同一个采集对象，RESYNC / QUALITY 才能作用到实际发送循环
             screen = self.capture
-            size = screen.frame_size()
+            screen.draw_cursor = False
+            screen.cursor_visible = False
+            try:
+                sample = screen.grab()
+            except Exception:
+                sample = None
+            size = sample.shape[:2] if sample is not None else screen.frame_size()
+            if sample is not None:
+                self._grab_frame = sample
+                self._grab_serial = 1
+                self._grab_black = screen.black
+                self._grab_backend = screen.backend
+                self._grab_backend_error = screen.backend_error
             self.resume_token = self.server.issue_resume(client_id, actual)
             self.sender = MessageSender(self.sock, on_error=self._on_send_error)
             self.sender.start()
             media = {}
             if str(self.server.config.get("media", "auto")).lower() != "off":
-                media = self._start_media(media_port, size)
+                media = self._start_media(media_port, size, sample)
             self._send("HELLO_OK", session_id=secrets.token_hex(8), epoch=self.epoch,
                        w=int(size[1]), h=int(size[0]), fps=screen.params["fps"],
                        name=self.server.config.device_name, resume=self.resume_token,
@@ -790,8 +808,6 @@ class ClientHandler:
             self.heartbeat_thread.start()
             # 指针改由主控端本地绘制：画面里不再混合指针，省得被缩放/压缩糊掉，
             # 也避免指针移动带动一片图块重传。
-            screen.draw_cursor = False
-            screen.cursor_visible = False
             threading.Thread(target=self._cursor_loop, daemon=True,
                              name="wd-cursor").start()
             threading.Thread(target=self._capture_loop, args=(screen,), daemon=True,
@@ -860,11 +876,15 @@ class ClientHandler:
                 if cur is not None:
                     self._grab_frame = cur
                     self._grab_serial += 1
+                    self._frame_ready.set()
             fps = self._effective_fps()
             if self.transfer_active:
                 fps = min(fps, 8)
-            next_at = started + 1.0 / max(1, fps)
-            if cur is None:
+            interval = 1.0 / max(1, fps)
+            if started - next_at >= interval:
+                next_at = started
+            next_at += interval
+            if cur is None and time.perf_counter() >= next_at:
                 # 桌面没变化：退避一点，避免空转吃 CPU
                 time.sleep(0.002)
 
@@ -897,39 +917,42 @@ class ClientHandler:
             time.sleep(CURSOR_INTERVAL)
 
     def _send_loop(self, screen):
-        # 节拍用高精度时钟：Windows 上 time.monotonic() 只有约 15.6ms 粒度，
-        # 用它算帧间隔会让每帧多睡一次，30 FPS 被压到 20 FPS 左右。
-        next_at = 0.0
-        idle_since = 0.0
+        # 采集线程负责帧率，发送线程直接消费最新画面。
         jpeg_active = False
         last_serial = -1
+        last_sent_at = time.monotonic()
         while self.alive:
+            self._frame_ready.clear()
             media = self._media_alive()
-            target_fps = self._effective_fps()
-            if self.transfer_active:
-                # 传文件时把画面降到 8 FPS，把带宽和 CPU 让给文件通道。
-                target_fps = min(target_fps, 8)
+            now = time.monotonic()
+            if self._stream_preset != self.quality:
+                self._stream_preset = self.quality
+                self.fps_cap = 0
+                self.encode_fast = False
+                self._slow_streak = self._fast_streak = 0
+            if now - self.last_stat >= 1.0:
+                self._publish_stats(now)
             with self.frame_lock:
                 serial = self._grab_serial
                 cur = self._grab_frame
                 black = self._grab_black
-            if cur is None or serial == last_serial:
-                # 桌面没有变化：不编码也不发送。
-                if self._refine_pending and not self.tile_mode:
-                    if time.monotonic() - self._last_sent_at >= REFINE_IDLE:
-                        self._refine_pending = False
-                        self._refine_once(screen)
-                if not idle_since:
-                    idle_since = time.perf_counter()
-                time.sleep(0.001 if time.perf_counter() - idle_since < 0.5 else 0.008)
+            # 图块依赖前一帧。发送队列忙时暂缓生成增量，只更新采集端的最新帧。
+            if (not media or self.tile_mode) and self.sender.pending_frames():
+                self._frame_ready.wait(0.004)
                 continue
-            now = time.perf_counter()
-            if now < next_at:
-                time.sleep(min(next_at - now, 0.004))
+            refresh = self._refresh.is_set()
+            if refresh:
+                self._refresh.clear()
+            if (self.tile_mode and self.hybrid_video and serial == last_serial
+                    and cur is not None and now - last_sent_at >= REFINE_IDLE):
+                with self.capture_lock:
+                    self.hybrid_video = False
+                    screen.prev = None
+                refresh = True
+            if cur is None or (serial == last_serial and not refresh):
+                self._frame_ready.wait(0.02)
                 continue
             last_serial = serial
-            idle_since = 0.0
-            next_at = now + 1.0 / max(1, target_fps)
             if not self._backend_logged:
                 detail = f"（{self._grab_backend_error}）" if self._grab_backend_error else ""
                 self.server.log.emit(f"采集后端：{self._grab_backend}{detail}")
@@ -944,29 +967,13 @@ class ClientHandler:
             if media and not self.tile_mode:
                 if not self._send_video(screen, cur):
                     break
-                self._refine_pending = True
             else:
                 ok, jpeg_active, want_video = self._send_tiles(screen, cur, jpeg_active)
                 if not ok:
                     break
                 if want_video and not self._send_video(screen, cur):
                     break
-            self._last_sent_at = time.monotonic()
-            now = time.monotonic()
-            if now - self.last_stat >= 1.0:
-                self._publish_stats(now)
-
-    def _refine_once(self, screen):
-        """画面静止后用无损图块重发一帧：把视频的 4:2:0 糊边换成原生像素。"""
-        frame = screen.last_frame()
-        if frame is None:
-            return
-        try:
-            # 注意：_send_tiles 内部自己会拿 capture_lock，这里不能再套一层（会死锁）。
-            screen.prev = None          # 强制整帧，不能用差分（画布已被视频帧覆盖过）
-            self._send_tiles(screen, frame, False)
-        except Exception:
-            pass
+            last_sent_at = time.monotonic()
 
     def _upload_dir(self) -> str:
         base = os.path.join(os.path.expanduser("~"), "Downloads")
@@ -1099,14 +1106,17 @@ class ClientHandler:
             elif typ == "RESYNC":
                 with self.capture_lock:
                     self.capture.prev = None
+                    self.hybrid_video = False
+                self._refresh.set()
+                self._frame_ready.set()
                 self._on_key_request()
             elif typ == "MEDIA_ACK":
                 self.media_acked = time.monotonic()
-                self.media_acked_once = True
                 try:
                     self.media_lost = max(0, int(meta.get("lost", 0) or 0))
                     self.media_err = max(0, int(meta.get("err", 0) or 0))
                     self.media_frames = max(0, int(meta.get("frames", 0) or 0))
+                    self.media_acked_once = self.media_frames > 0
                 except (TypeError, ValueError):
                     pass
             elif typ == "MEDIA_KEY":
@@ -1162,6 +1172,8 @@ class ClientSession(QObject):
         self.media = None
         self.media_sock = None
         self.media_epoch = 0
+        self._media_floor = -1
+        self._last_media_frame = -1
         self.codec_name = ""
         self.remote_size = (0, 0)
         self.stream_size = (0, 0)
@@ -1394,26 +1406,25 @@ class ClientSession(QObject):
         except RuntimeError:
             pass
 
-    def _on_media_rgb(self, rgb):
+    def _on_media_rgb(self, rgb, frame_id):
         if rgb is None:
             return
         height, width = int(rgb.shape[0]), int(rgb.shape[1])
         if width <= 0 or height <= 0:
             return
         stride = int(rgb.strides[0]) if rgb.ndim == 3 else width * 3
-        self.stream_size = (width, height)
         # QImage 不拥有 NumPy 缓冲；把 rgb 挂在 QImage 上保活，省掉每帧 6MB 的
         # 深拷贝。解码器返回的是新数组，不会被下一帧复用。
         img = QImage(rgb.data, width, height, stride, QImage.Format_RGB888)
         if img.isNull():
             return
         img._wd_rgb = rgb
-        if self.canvas is None or (self.canvas.width(), self.canvas.height()) != (width, height):
-            with self.canvas_lock:
-                self.canvas = QImage(width, height, QImage.Format_RGB888)
-                self.canvas.fill(QColor("#101318"))
-        self.mode = "H.265" if self.codec_name == "hevc" else "H.264"
         with self.frame_lock:
+            if frame_id <= self._media_floor:
+                return
+            self._last_media_frame = frame_id
+            self.stream_size = (width, height)
+            self.mode = "H.265" if self.codec_name == "hevc" else "H.264"
             notify = self.latest_frame is None
             self.latest_frame = img
         if notify:
@@ -1552,7 +1563,6 @@ class ClientSession(QObject):
                 if not self._apply_tiles(meta, payload):
                     self.resync()
                     continue
-                self.mode = str(meta.get("mode", "TILE无损"))
             elif typ == "FRAME_JPEG":
                 img = QImage.fromData(payload)
                 if img.isNull():
@@ -1560,7 +1570,6 @@ class ClientSession(QObject):
                     continue
                 with self.canvas_lock:
                     self.canvas = img.convertToFormat(QImage.Format_RGB888)
-                self.mode = "JPEG兼容"
             elif typ == "PING":
                 self._send("PONG", t=meta.get("t", 0), priority=True)
             elif typ == "PONG":
@@ -1580,6 +1589,7 @@ class ClientSession(QObject):
                 if self.media and codec != self.codec_name:
                     self.codec_name = codec
                     self.media.set_codec(codec)
+                    self._media_key()
                     self.mode = "H.265" if codec == "hevc" else "H.264"
                     self.log.emit(f"编码格式切换为 {self.mode}")
             elif typ == "CURSOR_IMG":
@@ -1607,6 +1617,13 @@ class ClientSession(QObject):
                 with self.canvas_lock:
                     frame_copy = self.canvas.copy()
                 with self.frame_lock:
+                    after_media = meta.get("after_media")
+                    if isinstance(after_media, int):
+                        if after_media < self._last_media_frame:
+                            continue
+                        self._media_floor = max(self._media_floor, after_media)
+                    self.stream_size = (frame_copy.width(), frame_copy.height())
+                    self.mode = str(meta.get("mode", "TILE无损")) if typ == "FRAME_TILES" else "JPEG兼容"
                     notify = self.latest_frame is None
                     # QImage(canvas) 只是浅拷贝，会与画布共享像素；UI 线程读取时
                     # 接收线程仍在画Tiles，必须深拷贝，否则画面会撕裂/闪黑块

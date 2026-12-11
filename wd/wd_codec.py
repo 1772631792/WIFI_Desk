@@ -18,7 +18,8 @@ CANDIDATES = {
         ("h264_nvenc", True, {"preset": "p4", "tune": "ull", "zerolatency": "1", "delay": "0"}),
         ("h264_qsv", True, {"preset": "veryfast", "async_depth": "1", "low_delay_brc": "1"}),
         ("h264_amf", True, {"usage": "ultralowlatency", "quality": "speed"}),
-        ("libx264", False, {"preset": "veryfast", "tune": "zerolatency"}),
+        ("libx264", False, {"preset": "veryfast", "tune": "zerolatency", "forced-idr": "1"}),
+        ("libx264rgb", False, {"preset": "veryfast", "tune": "zerolatency", "forced-idr": "1"}),
     ),
     "hevc": (
         ("hevc_qsv", True, {"preset": "veryfast", "async_depth": "1", "low_delay_brc": "1"}),
@@ -32,11 +33,13 @@ _NV12_CODECS = {"h264_qsv", "h264_mf", "h264_nvenc", "h264_amf",
                 "hevc_qsv", "hevc_mf", "hevc_nvenc", "hevc_amf"}
 
 # 4:4:4 目前只有软件编码器可靠支持；硬件编码器基本停在 4:2:0。
-_444_CODECS = {"libx264", "libx265"}
+_444_CODECS = {"libx264", "libx264rgb", "libx265"}
 
 # OpenCV/PyAV 的 RGB→YUV 走 BT.601 limited range；显式写进码流，避免解码端按
 # 未指定范围猜测，出现发灰或发黑。
 _COLOR_RANGE_MPEG = 1
+_COLOR_RANGE_FULL = 2
+_COLOR_SPACE_RGB = 0
 _COLOR_SPACE_BT601 = 6
 
 # CRF 在不同编码器里刻度不同：x265 通常比 x264 高 4 档，主观画质才接近。
@@ -55,6 +58,8 @@ def family_of(name: str) -> str:
 
 def _pixel_format(name: str, chroma: str) -> str:
     """按编码器和色度模式选输入像素格式。"""
+    if name == "libx264rgb":
+        return "rgb24"
     if chroma == "444" and name in _444_CODECS:
         return "yuv444p"
     return "nv12" if name in _NV12_CODECS else "yuv420p"
@@ -75,8 +80,8 @@ def _open_encoder(name: str, options: dict, width: int, height: int,
     # 解码端按码流里的范围/矩阵转换；不写的话不同播放器可能按 BT.709/limited
     # 猜测，导致颜色和本地原图对不上。
     try:
-        ctx.color_range = _COLOR_RANGE_MPEG
-        ctx.colorspace = _COLOR_SPACE_BT601
+        ctx.color_range = _COLOR_RANGE_FULL if ctx.pix_fmt == "rgb24" else _COLOR_RANGE_MPEG
+        ctx.colorspace = _COLOR_SPACE_RGB if ctx.pix_fmt == "rgb24" else _COLOR_SPACE_BT601
         ctx.color_primaries = _COLOR_SPACE_BT601
         ctx.color_trc = _COLOR_SPACE_BT601
     except AttributeError:
@@ -88,12 +93,12 @@ def _open_encoder(name: str, options: dict, width: int, height: int,
             # PyAV 没有暴露 rc_max_rate，只能走编码器自己的参数串（单位 kbps）。
             kbps = max(500, int(bitrate // 1000))
             value = int(crf) + _CRF_OFFSET.get(name, 0)
-            if name == "libx264":
+            if name in ("libx264", "libx264rgb"):
                 opts["crf"] = str(value)
                 # 屏幕内容优先保文字边缘：AQ 模式 2 偏向暗部/细节，轻微负 deblock
                 # 保留清晰度，psy-rd 只加很小的心理视觉权重，避免过度锐化。
                 opts["x264-params"] = (
-                    f"vbv-maxrate={kbps}:vbv-bufsize={kbps}:vbv-init=0:"
+                    f"vbv-maxrate={kbps}:vbv-bufsize={kbps}:"
                     "aq-mode=2:deblock=-1,-1:psy-rd=1.0,0.15")
             elif name == "libx265":
                 opts["crf"] = str(value)
@@ -133,8 +138,6 @@ def _to_frame(rgb: np.ndarray, width: int, height: int, pix_fmt: str):
         if not source.flags.writeable:
             source = source.copy()
         frame = av.VideoFrame.from_ndarray(source, format="rgb24")
-        if scaled:
-            return frame.reformat(width=int(width), height=int(height), format=pix_fmt)
         return frame.reformat(format=pix_fmt)
     frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(rgb), format="rgb24")
     if scaled:
@@ -157,13 +160,16 @@ def _benchmark(name: str, options: dict, width: int, height: int,
         frame[:: max(16, height // 12), :, :] = 220
     warmup = _to_frame(frame, width, height, ctx.pix_fmt)
     warmup.pts = 0
-    _ = ctx.encode(warmup)      # 预热：硬件编码器首帧要建会话，不能算进吞吐
+    packets = ctx.encode(warmup)  # 首帧建会话，耗时不计入稳态
+    if not packets or packets[0].pts != warmup.pts:
+        raise RuntimeError("编码器需要缓存输入帧")
     started = time.perf_counter()
     for index in range(3):
         video = _to_frame(frame, width, height, ctx.pix_fmt)
         video.pts = index + 1
-        _ = ctx.encode(video)
-    _ = ctx.encode(None)
+        packets = ctx.encode(video)
+        if not packets or packets[0].pts != video.pts:
+            raise RuntimeError("编码器需要缓存输入帧")
     return (time.perf_counter() - started) / 3.0
 
 
@@ -181,6 +187,8 @@ def select_encoder(width: int, height: int, fps: int, bitrate: int,
     for fam in families:
         for name, hardware, options in CANDIDATES.get(fam, ()):
             if chroma == "444" and (hardware or name not in _444_CODECS):
+                continue
+            if chroma != "444" and name == "libx264rgb":
                 continue
             try:
                 elapsed = _benchmark(name, options, width, height, fps, bitrate,
@@ -218,6 +226,8 @@ class H264Encoder:
         self.bitrate = max(500_000, int(bitrate))
         self.crf = max(0, int(crf))
         self.chroma = "444" if str(chroma) == "444" else "420"
+        if codec == "libx264rgb" and (self.chroma == "420" or codec not in av.codecs_available):
+            codec = "libx264"
         if codec and self.chroma == "444" and codec not in _444_CODECS:
             # 缓存里可能是硬件编码器；清晰档必须回退到软件 4:4:4。
             codec = ""
@@ -233,48 +243,43 @@ class H264Encoder:
                 self.width, self.height, self.fps, self.bitrate, self.crf, family,
                 sample, self.chroma)
         # 编码跟不上时先换 ultrafast（保住分辨率），比直接降分辨率观感好得多。
-        self.fast = bool(fast and self.name in ("libx264", "libx265"))
+        self.fast = bool(fast and self.name in _444_CODECS)
         if self.fast:
             self.options = dict(self.options)
             self.options["preset"] = "ultrafast"
         self.ctx = _open_encoder(self.name, self.options, self.width, self.height,
                                  self.fps, self.bitrate, max(1, self.fps), self.crf,
                                  self.chroma)
+        self.ctx.open()
         self.pix_fmt = self.ctx.pix_fmt
         self.pts = 0
         self.force_keyframe = True
         self.lock = threading.Lock()
 
     def request_keyframe(self):
-        self.force_keyframe = True
+        with self.lock:
+            self.force_keyframe = True
 
     def set_bitrate(self, bitrate: int):
         self.set_quality(self.crf, bitrate)
 
     def set_quality(self, crf: int, bitrate: int):
-        """CRF 只能在开编码器时设定，变化超过 2 档就重建（重建后首帧为关键帧）。"""
+        """重建软件编码上下文以应用 CRF 和 VBV，首帧用 IDR 接续。"""
         crf = max(10, min(40, int(crf)))
         bitrate = max(500_000, min(120_000_000, int(bitrate)))
         with self.lock:
-            self.bitrate = bitrate
-            if abs(crf - self.crf) < 2:
-                if self.ctx is not None:
-                    try:
-                        self.ctx.bit_rate = bitrate
-                    except Exception:
-                        pass
+            if self.ctx is None or (crf, bitrate) == (self.crf, self.bitrate):
                 return
-            self.crf = crf
-            if self.name not in ("libx264", "libx265") or self.ctx is None:
-                return
-            try:
-                self.ctx = _open_encoder(self.name, self.options, self.width, self.height,
-                                         self.fps, bitrate, max(1, self.fps), crf,
-                                         self.chroma)
-                self.pix_fmt = self.ctx.pix_fmt
+            if self.name in _444_CODECS:
+                ctx = _open_encoder(self.name, self.options, self.width, self.height,
+                                    self.fps, bitrate, self.fps, crf, self.chroma)
+                ctx.open()
+                self.ctx = ctx
                 self.force_keyframe = True
-            except Exception:
-                pass
+            else:
+                self.ctx.bit_rate = bitrate
+            self.crf = crf
+            self.bitrate = bitrate
 
     def encode(self, rgb: np.ndarray) -> EncodedFrame:
         with self.lock:
@@ -301,6 +306,13 @@ def _frame_to_rgb(frame):
     """解码帧 → RGB。OpenCV 的 YUV 转换比 swscale 快约 2 倍。"""
     if cv2 is not None and frame.format.name == "yuv420p":
         return cv2.cvtColor(frame.to_ndarray(format="yuv420p"), cv2.COLOR_YUV2RGB_I420)
+    if cv2 is not None and frame.format.name == "gbrp":
+        green, blue, red = (
+            np.ndarray((frame.height, frame.width), dtype=np.uint8, buffer=plane,
+                       strides=(plane.line_size, 1))
+            for plane in frame.planes
+        )
+        return cv2.merge((red, green, blue))
     return frame.to_ndarray(format="rgb24")
 
 

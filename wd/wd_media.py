@@ -21,7 +21,7 @@ MTU = 1200
 MAX_PAYLOAD = MTU - HEADER_SIZE - TAG_SIZE
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 MAX_FRAGMENTS = 20000
-REPLAY_WINDOW = 4096
+REPLAY_WINDOW = 16384
 FLAG_KEY = 0x01
 FLAG_RAW = 0x02
 FLAG_CURSOR = 0x04   # 画面里是否已经画了远端指针
@@ -37,10 +37,10 @@ KEY_REQUEST_INTERVAL = 0.5
 NACK_MAGIC = b"WNK1"
 NACK_HEADER = struct.Struct(">4sIBQ")   # magic, epoch, count, counter
 NACK_INTERVAL = 0.008       # 收端两次扫描的最小间隔
-NACK_RETRY = 0.06           # 同一序号重发请求的间隔
-NACK_WINDOW = 192           # 回看的序号范围
+NACK_RETRY = 0.015          # 同一分片最多每 15ms 请求一次
+REPAIR_WINDOW = 0.045       # 预测帧等缺片的最长时间
 NACK_BATCH = 16             # 单包最多点名几个序号
-HISTORY_SIZE = 512          # 发送端缓存的包数量（约 600KB）
+HISTORY_SIZE = 4096         # 给大关键帧保留重传历史
 
 
 def _flip_prefix(prefix: bytes) -> bytes:
@@ -79,7 +79,7 @@ class MediaTx:
         self.history = collections.OrderedDict()
         self.lock = threading.Lock()
         self._pace_at = time.monotonic()
-        self._tokens = 0.0
+        self._tokens = self._burst_budget()
         self._control_running = False
         self._control_thread = None
         self._on_key_request = None
@@ -114,20 +114,23 @@ class MediaTx:
         if len(data) >= 4 and data[:4] == NACK_MAGIC:
             self._handle_nack(data, addr)
             return
-        if len(data) != KEY_HEADER.size + 12 + TAG_SIZE:
+        if len(data) != KEY_HEADER.size + 8 + TAG_SIZE:
             return
         header = data[:KEY_HEADER.size]
         magic, epoch = KEY_HEADER.unpack(header)
         if magic != KEY_MAGIC or epoch != self.epoch:
             return
         seq = struct.unpack(">Q", data[KEY_HEADER.size:KEY_HEADER.size + 8])[0]
+        if seq <= self._request_seq:
+            return
         nonce = self.request_prefix + struct.pack(">Q", seq)
         try:
-            self.aes.decrypt(nonce, data[KEY_HEADER.size:], header)
+            self.aes.decrypt(nonce, data[KEY_HEADER.size + 8:], header)
         except Exception:
             return
         if addr[0] != self.peer[0]:
             return
+        self._request_seq = seq
         now = time.monotonic()
         if now - self._last_request_at < KEY_REQUEST_INTERVAL:
             return
@@ -169,14 +172,16 @@ class MediaTx:
     def set_bitrate(self, bitrate: int):
         self.bitrate = max(500_000, min(120_000_000, int(bitrate)))
 
+    def _burst_budget(self):
+        return min(4 * 1024 * 1024, max(1024 * 1024, self.bitrate / 8.0))
+
     def _pace(self, size: int):
         now = time.monotonic()
         elapsed = max(0.0, now - self._pace_at)
         self._pace_at = now
         # 突发额度按 1 秒码率累积，限制在 1–4MB：既能一次发出大关键帧，
         # 又不会在高码率下把整秒画面堆进内核缓冲，抬高接收端延迟。
-        burst = min(4 * 1024 * 1024, max(1024 * 1024, self.bitrate / 8.0))
-        self._tokens = min(burst, self._tokens + elapsed * self.bitrate / 8.0)
+        self._tokens = min(self._burst_budget(), self._tokens + elapsed * self.bitrate / 8.0)
         need = size - self._tokens
         if need <= 0:
             self._tokens -= size
@@ -184,7 +189,9 @@ class MediaTx:
         delay = min(0.25, need * 8.0 / self.bitrate)
         if delay > 0:
             time.sleep(delay)
-        self._tokens = max(0.0, self._tokens + delay * self.bitrate / 8.0 - size)
+        after = time.monotonic()
+        self._tokens = max(0.0, self._tokens + (after - now) * self.bitrate / 8.0 - size)
+        self._pace_at = after
 
     def send(self, payload: bytes, keyframe: bool = False, raw: bool = False,
              frame_id: int = 0, cursor: bool = False):
@@ -258,6 +265,7 @@ class MediaRx:
         self.cursor_visible = True
         self.pending = {}
         self.last_frame_id = 0
+        self.last_frame_seq = 0
         self.need_keyframe = False
         self.seen = set()
         self.last_seq = 0
@@ -289,18 +297,30 @@ class MediaRx:
             "nacks": self.nacks,
         }
 
-    def _maybe_nack(self):
-        """扫最近的序号窗口，把缺口按序号点名重发（一次 RTT 就能补齐）。"""
-        now = time.monotonic()
+    def _maybe_nack(self, now):
+        """优先补最早等待的那一帧，已跳过的帧不再重传。"""
         if now - self._nack_at < NACK_INTERVAL or not self.peer or self.sock is None:
             return
-        if self.last_seq <= 0:
+        if not self.pending:
+            return
+        frame_id = min(self.pending)
+        entry = self.pending[frame_id]
+        if now - entry["at"] < NACK_INTERVAL:
+            return
+        first = entry["first_seq"]
+        if frame_id > self.last_frame_id + 1:
+            # 整帧丢失时从下一帧的首片序号反推缺口。
+            sequences = range(max(self.last_frame_seq + 1, first - HISTORY_SIZE), first)
+        elif entry["got"] < entry["count"]:
+            end = entry["count"]
+            if now - entry["last_part"] < NACK_INTERVAL:
+                end = min(end, self.last_seq - first + 1)
+            sequences = (first + i for i in range(end) if entry["parts"][i] is None)
+        else:
             return
         self._nack_at = now
         missing = []
-        for seq in range(max(1, self.last_seq - NACK_WINDOW), self.last_seq + 1):
-            if seq in self.seen:
-                continue
+        for seq in sequences:
             last = self._nacked.get(seq, 0.0)
             if now - last < NACK_RETRY:
                 continue
@@ -360,7 +380,7 @@ class MediaRx:
         self._request_seq = (self._request_seq + 1) & 0xFFFFFFFFFFFFFFFF
         header = KEY_HEADER.pack(KEY_MAGIC, self.epoch)
         nonce = self.request_prefix + struct.pack(">Q", self._request_seq)
-        packet = header + self.aes.encrypt(nonce, b"", header)
+        packet = header + struct.pack(">Q", self._request_seq) + self.aes.encrypt(nonce, b"", header)
         try:
             self.sock.sendto(packet, self.peer)
         except OSError:
@@ -371,15 +391,16 @@ class MediaRx:
         self._request_keyframe()
 
     def _run(self):
-        self.decoder = H264Decoder(self.codec)
+        with self.decoder_lock:
+            self.decoder = H264Decoder(self.codec)
         try:
+            next_repair = 0.0
             while self.running:
                 try:
-                    ready, _, _ = select.select([self.sock], [], [], 0.02)
+                    ready, _, _ = select.select([self.sock], [], [], NACK_INTERVAL if self.pending else 0.02)
                 except (OSError, ValueError):
                     break
                 if not ready:
-                    self._maybe_nack()
                     self._expire()
                     continue
                 try:
@@ -387,10 +408,15 @@ class MediaRx:
                 except OSError:
                     break
                 self._handle(data)
-                self._expire()
+                now = time.monotonic()
+                if now >= next_repair:
+                    self._expire()
+                    next_repair = now + NACK_INTERVAL
         finally:
-            if self.decoder:
-                self.decoder.close()
+            with self.decoder_lock:
+                if self.decoder:
+                    self.decoder.close()
+                    self.decoder = None
             try:
                 self.sock.close()
             except OSError:
@@ -398,15 +424,36 @@ class MediaRx:
 
     def _expire(self):
         now = time.monotonic()
-        dead = [key for key, item in self.pending.items()
-                if now - item["at"] > 1.0 or key < self.last_frame_id - 32]
-        for key in dead:
-            self.pending.pop(key, None)
-            self.lost += 1
-        if len(self.pending) > 8:
-            for key in sorted(self.pending)[:-4]:
-                self.pending.pop(key, None)
-                self.lost += 1
+        self._drain(now)
+        self._maybe_nack(now)
+        if self.need_keyframe and self._last_key_request:
+            self._request_keyframe()
+
+    def _drain(self, now):
+        while self.pending:
+            frame_id = min(self.pending)
+            entry = self.pending[frame_id]
+            complete = entry["got"] == entry["count"]
+            keyframe = bool(entry["flags"] & FLAG_KEY)
+            raw = bool(entry["flags"] & FLAG_RAW)
+            following = frame_id == self.last_frame_id + 1
+            if complete and (following or keyframe or raw):
+                self.pending.pop(frame_id)
+                self.lost += frame_id - self.last_frame_id - 1
+                self.last_frame_id = frame_id
+                self.last_frame_seq = entry["first_seq"] + entry["count"] - 1
+                self._deliver(b"".join(entry["parts"]), keyframe, raw,
+                              bool(entry["flags"] & FLAG_CURSOR))
+                continue
+            since = entry["last_part"] if not complete else entry["at"]
+            if len(self.pending) <= 8 and now - since < REPAIR_WINDOW:
+                break
+            self.pending.pop(frame_id)
+            self.lost += frame_id - self.last_frame_id
+            self.last_frame_id = frame_id
+            self.last_frame_seq = entry["first_seq"] + entry["count"] - 1
+            self.need_keyframe = True
+            self._request_keyframe()
 
     def _handle(self, data: bytes):
         if len(data) < HEADER_SIZE + TAG_SIZE:
@@ -420,45 +467,38 @@ class MediaRx:
             return
         if frag_count < 1 or frag_count > MAX_FRAGMENTS or frag_index >= frag_count:
             return
-        if not self._accept_seq(seq):
+        if frame_id <= self.last_frame_id or seq <= frag_index or seq in self.seen:
             return
-        self._maybe_nack()
         nonce = self.nonce_prefix + struct.pack(">Q", seq)
         try:
             chunk = self.aes.decrypt(nonce, data[HEADER_SIZE:], header)
         except Exception:
             return
+        if not self._accept_seq(seq):
+            return
         self.bytes += len(data)
         now = time.monotonic()
         entry = self.pending.get(frame_id)
         if entry is None:
-            if self.last_frame_id and frame_id > self.last_frame_id + 1:
-                self.need_keyframe = True
-                self._request_keyframe()
-                for key in [item for item in self.pending if item < frame_id]:
-                    self.pending.pop(key, None)
-                    self.lost += 1
             entry = {
                 "parts": [None] * frag_count,
                 "got": 0,
                 "count": frag_count,
                 "flags": flags,
                 "at": now,
+                "first_seq": seq - frag_index,
             }
             self.pending[frame_id] = entry
-        elif entry["count"] != frag_count:
+        elif (entry["count"] != frag_count or entry["flags"] != flags
+              or entry["first_seq"] != seq - frag_index):
             return
         if entry["parts"][frag_index] is not None:
             return
         entry["parts"][frag_index] = chunk
         entry["got"] += 1
-        if entry["got"] != entry["count"]:
-            return
-        payload = b"".join(entry["parts"])
-        self.pending.pop(frame_id, None)
-        self.last_frame_id = max(self.last_frame_id, frame_id)
-        self._deliver(payload, bool(flags & FLAG_KEY), bool(flags & FLAG_RAW),
-                      bool(flags & FLAG_CURSOR))
+        entry["last_part"] = now
+        if entry["got"] == entry["count"]:
+            self._drain(now)
 
     def _deliver(self, payload: bytes, keyframe: bool, raw: bool, cursor: bool = True):
         if cursor != self.cursor_visible:
@@ -480,11 +520,12 @@ class MediaRx:
                 self._request_keyframe()
                 return
             self.need_keyframe = False
-            if self.decoder:
-                self.decoder.reset()
+            with self.decoder_lock:
+                if self.decoder:
+                    self.decoder.reset()
             self.frames += 1
             if self.on_snapshot:
-                self.on_snapshot(rgb)
+                self.on_snapshot(rgb, self.last_frame_id)
             return
         if self.need_keyframe and not keyframe:
             self.lost += 1
@@ -508,4 +549,4 @@ class MediaRx:
         for rgb in decoded:
             self.frames += 1
             if self.on_frame:
-                self.on_frame(rgb)
+                self.on_frame(rgb, self.last_frame_id)

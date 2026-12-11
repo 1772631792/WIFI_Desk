@@ -21,20 +21,20 @@ _CAMERA_LOCK = threading.Lock()
 # dynamic_ratio 是切换到整帧 JPEG 的阈值，越高越偏向无损瓦片。
 # crf 为 H.264 恒定质量：ABR 在画面突然变化时会先糊一段，CRF 立刻按内容给足码率。
 PRESETS = {
-    "auto": {"tile": 96, "fps": 30, "quality": 93, "dynamic_ratio": 0.55,
-             "full_chroma": True, "zlib_level": 2, "bitrate": 30_000_000, "crf": 19,
-             "hybrid": True, "chroma": "420"},
+    "auto": {"tile": 96, "fps": 60, "quality": 96, "dynamic_ratio": 0.55,
+             "full_chroma": True, "zlib_level": 1, "bitrate": 60_000_000, "crf": 16,
+             "hybrid": False, "chroma": "444", "codec": "libx264rgb"},
     "office": {"tile": 64, "fps": 30, "quality": 96, "dynamic_ratio": 0.80,
                "full_chroma": True, "zlib_level": 3, "bitrate": 20_000_000, "crf": 19,
                "hybrid": True, "chroma": "420"},
     "sharp": {"tile": 48, "fps": 30, "quality": 98, "dynamic_ratio": 0.92,
               "full_chroma": True, "zlib_level": 2, "bitrate": 60_000_000, "crf": 16,
-              "hybrid": True, "chroma": "420"},
-    # 清晰优先：静态文字/表格走无损图块，滚动和视频走软件 4:4:4。
+              "hybrid": False, "chroma": "444", "codec": "libx264rgb"},
+    # 清晰优先：静止和滚动都走软件 4:4:4。
     # 4:4:4 保留 ClearType 的彩色边缘，代价是比 4:2:0 多 20%~40% 码率。
     "clarity": {"tile": 64, "fps": 30, "quality": 96, "dynamic_ratio": 0.55,
                 "full_chroma": True, "zlib_level": 2, "bitrate": 40_000_000, "crf": 17,
-                "hybrid": True, "chroma": "444", "codec": "libx264"},
+                "hybrid": False, "chroma": "444", "codec": "libx264rgb"},
     # 1080P 超清（内部 key 保留 qhd60 兼容旧配置）：固定 1080p 输出，60 FPS，
     # 高码率视频，不切无损图块，避免“静止清晰/运动发糊”来回跳。
     "qhd60": {"tile": 64, "fps": 60, "quality": 96, "dynamic_ratio": 0.55,
@@ -79,7 +79,7 @@ class AdaptiveQuality:
         # 远程桌面宁可掉画质也别掉帧：帧率下限保持在流畅区间。
         if self.preset == "power":
             self.floor_fps = 15
-        elif self.preset == "qhd60":
+        elif self.preset in ("auto", "qhd60"):
             self.floor_fps = 30
         else:
             self.floor_fps = 24
@@ -122,7 +122,8 @@ class AdaptiveQuality:
 
     def _apply(self):
         base = self.base
-        fps = int(round(base["fps"] * (0.7 + 0.3 * self.level)))
+        keep_detail = self.preset in ("auto", "sharp", "clarity", "qhd60")
+        fps = int(round(base["fps"] * (self.level if keep_detail else 0.7 + 0.3 * self.level)))
         fps = max(self.floor_fps, min(base["fps"], fps))
         quality = int(round(base["quality"] - (1.0 - self.level) * 22))
         quality = max(self.floor_quality, min(base["quality"], quality))
@@ -134,7 +135,8 @@ class AdaptiveQuality:
         self.params["bitrate"] = max(1_500_000, int(base["bitrate"] * (0.55 + 0.45 * self.level)))
         # 链路变差时放宽 CRF（牺牲细节换码率），而不是一刀切降分辨率。
         # 幅度要克制：CRF 一涨，静态文字就整片发糊，而远程桌面绝大部分时间看的正是静态字。
-        self.params["crf"] = int(round(min(30, base.get("crf", 20) + (1.0 - self.level) * 4)))
+        if not keep_detail:
+            self.params["crf"] = int(round(min(30, base.get("crf", 20) + (1.0 - self.level) * 4)))
 
 
 class ScreenCapture:
@@ -149,6 +151,7 @@ class ScreenCapture:
         self._last = None
         self._closed = False
         self._first = True
+        self._last_cursor_visible = False
         self.cursor_visible = True
         # 主控端支持本地画指针时置 False：指针由主控端按原生分辨率绘制，
         # 既不糊，也不会因为指针移动而整片图块重传。
@@ -220,14 +223,10 @@ class ScreenCapture:
                         self.cursor_visible = False
                     self.black = self._is_black(cur)
                     return cur
-            if not self._first:
+            if self._camera is not None and not self._first:
                 return None
-        if self._last is not None:
-            # DXGI 在画面静止时可能没有新帧，复用上一帧交给差异检测即可。
-            return self._last
-        cur = np.asarray(ImageGrab.grab())
+        cur = np.array(ImageGrab.grab())
         self._first = False
-        self._last = cur
         if self.draw_cursor:
             try:
                 self.cursor_visible = bool(_draw_cursor(cur))
@@ -235,6 +234,12 @@ class ScreenCapture:
                 self.cursor_visible = False
         else:
             self.cursor_visible = False
+        if (self._last is not None and cur.shape == self._last.shape
+                and self.cursor_visible == self._last_cursor_visible
+                and cv2.norm(cur, self._last, cv2.NORM_INF) == 0):
+            return None
+        self._last = cur
+        self._last_cursor_visible = self.cursor_visible
         self.black = self._is_black(cur)
         return cur
 
@@ -242,10 +247,6 @@ class ScreenCapture:
     def _is_black(cur: np.ndarray) -> bool:
         # 锁屏/切换用户/安全桌面时可能抓到全黑，先标记避免把黑帧发出去。
         return bool(cur.size and cur[::16, ::16].mean() < 2.0)
-
-    def last_frame(self):
-        """最近一帧（不触发新的抓屏），供静止后补无损帧使用。"""
-        return self._last
 
     def close(self):
         # dxcam.create 是进程内单例；重连时旧会话若 release，会让新会话
