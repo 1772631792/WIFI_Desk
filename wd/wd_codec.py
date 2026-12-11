@@ -308,26 +308,29 @@ class H264Encoder:
             self.ctx = None
 
 
-def _frame_to_rgb(frame):
-    """解码帧 → RGB。OpenCV 的 YUV 转换比 swscale 快约 2 倍。"""
+def _frame_to_rgb(frame, bgra=False, alpha=None):
+    """转换为 RGB，或直接生成 Qt 在 Windows 上使用的 BGRA。"""
     if cv2 is not None and frame.format.name == "yuv420p":
-        return cv2.cvtColor(frame.to_ndarray(format="yuv420p"), cv2.COLOR_YUV2RGB_I420)
+        conversion = cv2.COLOR_YUV2BGRA_I420 if bgra else cv2.COLOR_YUV2RGB_I420
+        return cv2.cvtColor(frame.to_ndarray(format="yuv420p"), conversion)
     if cv2 is not None and frame.format.name == "gbrp":
         green, blue, red = (
             np.ndarray((frame.height, frame.width), dtype=np.uint8, buffer=plane,
                        strides=(plane.line_size, 1))
             for plane in frame.planes
         )
-        return cv2.merge((red, green, blue))
-    return frame.to_ndarray(format="rgb24")
+        return cv2.merge((blue, green, red, alpha) if bgra else (red, green, blue))
+    return frame.to_ndarray(format="bgra" if bgra else "rgb24")
 
 
 class H264Decoder:
-    def __init__(self, codec: str = "h264"):
+    def __init__(self, codec: str = "h264", display_bgra=False):
         self.codec = codec if codec in ("h264", "hevc") else "h264"
         self.ctx = CodecContext.create(self.codec, "r")
         self.lock = threading.Lock()
         self.chroma = ""
+        self.display_bgra = display_bgra
+        self._alpha = None
 
     def _reset_locked(self):
         try:
@@ -358,11 +361,19 @@ class H264Decoder:
                     self.chroma = "4:2:2"
                 else:
                     self.chroma = ""
-            return [_frame_to_rgb(frame) for frame in frames]
+            return [self._convert_frame(frame) for frame in frames]
+
+    def _convert_frame(self, frame):
+        if self.display_bgra and cv2 is not None and frame.format.name == "gbrp":
+            shape = (frame.height, frame.width)
+            if self._alpha is None or self._alpha.shape != shape:
+                self._alpha = np.full(shape, 255, dtype=np.uint8)
+        return _frame_to_rgb(frame, self.display_bgra, self._alpha)
 
     def close(self):
         with self.lock:
             self.ctx = None
+            self._alpha = None
 
 
 def probe(width: int = 640, height: int = 360, fps: int = 30, sample=None) -> str:

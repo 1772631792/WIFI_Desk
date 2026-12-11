@@ -261,11 +261,13 @@ class MediaTx:
 class MediaRx:
     def __init__(self, key: bytes, nonce_prefix: bytes, width: int, height: int,
                  epoch: int = 1, on_frame=None, on_snapshot=None, on_keyframe=None,
-                 sock=None, peer=None, codec: str = "h264", on_cursor=None, direct=False):
+                 sock=None, peer=None, codec: str = "h264", on_cursor=None, direct=False,
+                 display_bgra=False):
         self.width = int(width)
         self.height = int(height)
         self.epoch = int(epoch)
         self.codec = codec if codec in ("h264", "hevc") else "h264"
+        self.display_bgra = display_bgra
         self.aes = AESGCM(key)
         self.direct_key = _direct_key(key) if direct else None
         self.nonce_prefix = bytes(nonce_prefix[:4]).ljust(4, b"\x00")
@@ -384,7 +386,7 @@ class MediaRx:
                     self.decoder.close()
                 except Exception:
                     pass
-            self.decoder = H264Decoder(codec)
+            self.decoder = H264Decoder(codec, display_bgra=self.display_bgra)
             self.need_keyframe = True
 
     def _accept_seq(self, seq: int) -> bool:
@@ -424,7 +426,7 @@ class MediaRx:
 
     def _run(self):
         with self.decoder_lock:
-            self.decoder = H264Decoder(self.codec)
+            self.decoder = H264Decoder(self.codec, display_bgra=self.display_bgra)
         try:
             self.sock.setblocking(False)
             next_repair = 0.0

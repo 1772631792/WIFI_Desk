@@ -5,8 +5,8 @@ import os
 import threading
 import time
 
-from PySide6.QtCore import Qt, QEvent, QSize, QRectF, Signal, QTimer, QPropertyAnimation
-from PySide6.QtGui import QImage, QPixmap, QColor, QCursor, QGuiApplication, QPainter
+from PySide6.QtCore import Qt, QEvent, QPointF, QRect, QSize, QRectF, Signal, QTimer, QPropertyAnimation
+from PySide6.QtGui import QImage, QPixmap, QColor, QCursor, QGuiApplication, QPainter, QRegion
 from PySide6.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
     QScrollArea, QFrame, QComboBox, QCheckBox, QSpinBox, QLineEdit,
@@ -404,15 +404,18 @@ def _display_pixmap(img: QImage, target: QSize, dpr: float, sharp: bool = False)
     """按物理像素缩放，固定缩放算法以维持文字边缘的一致性。"""
     if target == img.size():
         pix = QPixmap.fromImage(img)
+        pix._wd_image = img  # Qt 可在 RGB32 下共享外部像素缓冲
         pix.setDevicePixelRatio(dpr)
         return pix
     shrink = target.width() < img.width() or target.height() < img.height()
     pix = None
-    if shrink and cv2 is not None and np is not None and img.format() == QImage.Format_RGB888:
+    fmt = img.format()
+    if shrink and cv2 is not None and np is not None and fmt in (QImage.Format_RGB888, QImage.Format_RGB32):
         try:
+            channels = 4 if fmt == QImage.Format_RGB32 else 3
             rows = np.frombuffer(img.constBits(), dtype=np.uint8).reshape(
                 img.height(), img.bytesPerLine())
-            src = rows[:, : img.width() * 3].reshape(img.height(), img.width(), 3)
+            src = rows[:, : img.width() * channels].reshape(img.height(), img.width(), channels)
             interp = cv2.INTER_AREA if target.width() * 2 < img.width() else cv2.INTER_CUBIC
             small = cv2.resize(src, (target.width(), target.height()), interpolation=interp)
             # 较小窗口的字最容易被缩软。大画布保留单次缩放以减少界面线程开销。
@@ -420,8 +423,10 @@ def _display_pixmap(img: QImage, target: QSize, dpr: float, sharp: bool = False)
                 soft = cv2.GaussianBlur(small, (3, 3), 0)
                 small = cv2.addWeighted(small, 1.18, soft, -0.18, 0)
             view = QImage(small.data, target.width(), target.height(),
-                          target.width() * 3, QImage.Format_RGB888)
+                          int(small.strides[0]), fmt)
+            view._wd_rgb = small
             pix = QPixmap.fromImage(view)
+            pix._wd_image = view
         except Exception:
             pix = None
     if pix is None:
@@ -439,16 +444,13 @@ def _separator() -> QFrame:
     return line
 
 
-class RemoteView(QLabel):
+class RemoteView(QWidget):
     def __init__(self, owner):
         super().__init__()
         self.owner = owner
-        self.setAlignment(Qt.AlignCenter)
-        self.setStyleSheet("background:#05070A;")
-        self.setAutoFillBackground(False)
-        # 画面每帧覆盖整个 view，不需要 Qt 先擦背景，能省一次全尺寸填充。
+        self.frame = QPixmap()
+        self.frame_origin = QPointF()
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
-        self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setCursor(Qt.ArrowCursor)
@@ -488,9 +490,26 @@ class RemoteView(QLabel):
         self.owner._update_grab_active()
 
     def paintEvent(self, event):
-        super().paintEvent(event)
-        # 远端指针由本机按原生分辨率绘制，不参与画面缩放/压缩
-        self.owner.paint_cursor(self)
+        painter = QPainter(self)
+        bounds = QRectF(self.frame_origin, self.frame.deviceIndependentSize())
+        left, top = math.ceil(bounds.left()), math.ceil(bounds.top())
+        drawn = QRect(left, top, max(0, math.floor(bounds.right()) - left),
+                      max(0, math.floor(bounds.bottom()) - top))
+        borders = event.region().subtracted(QRegion(drawn))
+        if not borders.isEmpty():
+            painter.setClipRegion(borders)
+            painter.fillRect(event.rect(), Qt.black)
+            painter.setClipping(False)
+        if not self.frame.isNull():
+            painter.drawPixmap(self.frame_origin, self.frame)
+        self.owner.paint_cursor(painter)
+        painter.end()
+
+    def show_frame(self, frame, origin):
+        if frame.cacheKey() != self.frame.cacheKey() or origin != self.frame_origin:
+            self.frame = frame
+            self.frame_origin = origin
+            self.update()
 
 
 class RemoteWindow(QWidget):
@@ -502,6 +521,7 @@ class RemoteWindow(QWidget):
         self.config = config
         self.canvas = QImage()
         self._rendered_frame = None
+        self._rendered_pixmap = QPixmap()
         self._in_view = False
         self._view_timer = QTimer(self)
         self._view_timer.setSingleShot(True)
@@ -692,7 +712,10 @@ class RemoteWindow(QWidget):
         self.scroll.setWidgetResizable(False)
         self.scroll.setFrameShape(QFrame.NoFrame)
         self.scroll.setAlignment(Qt.AlignCenter)
-        self.scroll.setStyleSheet("QScrollArea{background:#000;border:none;}")
+        viewport = self.scroll.viewport()
+        viewport.setObjectName("remoteViewport")
+        viewport.setAttribute(Qt.WA_StyledBackground, True)
+        self.scroll.setStyleSheet("QScrollArea, #remoteViewport { background:#000; border:none; }")
         self.scroll.viewport().installEventFilter(self)
         root.addWidget(self.scroll, 1)
         self.status_overlay = QLabel("连接中断，正在重连…", self)
@@ -782,12 +805,14 @@ class RemoteWindow(QWidget):
             self.view.setFixedSize(want)
         render_key = (self.canvas.cacheKey(), target.width(), target.height(), dpr, clarity)
         if render_key != self._rendered_frame:
-            self.view.setPixmap(_display_pixmap(self.canvas, target, dpr, sharp=clarity))
+            self._rendered_pixmap = _display_pixmap(self.canvas, target, dpr, sharp=clarity)
             self._rendered_frame = render_key
         box = self.view.size()
         shown_w = target.width() / dpr
         shown_h = target.height() / dpr
-        offset = ((box.width() - shown_w) / 2.0, (box.height() - shown_h) / 2.0)
+        offset = (math.floor((box.width() * dpr - target.width()) / 2) / dpr,
+                  math.floor((box.height() * dpr - target.height()) / 2) / dpr)
+        self.view.show_frame(self._rendered_pixmap, QPointF(*offset))
         if (shown_w, shown_h) != self._shown_size or offset != self.offset:
             self._shown_size = (shown_w, shown_h)
             self.offset = offset
@@ -890,13 +915,11 @@ class RemoteWindow(QWidget):
             if rect is not None:
                 self.view.update(rect.toAlignedRect().adjusted(-1, -1, 1, 1))
 
-    def paint_cursor(self, widget):
+    def paint_cursor(self, painter):
         sprite = self.client.cursor_sprite
         if self._cursor_rect is None or sprite is None:
             return
-        painter = QPainter(widget)
         painter.drawImage(self._cursor_rect, sprite)
-        painter.end()
 
     def pick_files(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "选择要发送到被控端的文件")

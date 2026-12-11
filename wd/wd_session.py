@@ -1453,7 +1453,7 @@ class ClientSession(QObject):
                 on_frame=self._on_media_rgb, on_snapshot=self._on_media_rgb,
                 on_keyframe=self._media_key, sock=sock, peer=(peer[0], port, *peer[2:]),
                 codec=str(info.get("codec", "h264") or "h264"),
-                on_cursor=self._on_cursor, direct=direct)
+                on_cursor=self._on_cursor, direct=direct, display_bgra=True)
             self.media_epoch = epoch
             rx.start()
             # 先发一个加密关键帧请求：NAT 打洞后本端 UDP 映射可能还没建立，
@@ -1500,10 +1500,11 @@ class ClientSession(QObject):
         height, width = int(rgb.shape[0]), int(rgb.shape[1])
         if width <= 0 or height <= 0:
             return
-        stride = int(rgb.strides[0]) if rgb.ndim == 3 else width * 3
+        stride = int(rgb.strides[0])
+        fmt = QImage.Format_RGB32 if rgb.shape[2] == 4 else QImage.Format_RGB888
         # QImage 不拥有 NumPy 缓冲；把 rgb 挂在 QImage 上保活，省掉每帧 6MB 的
         # 深拷贝。解码器返回的是新数组，不会被下一帧复用。
-        img = QImage(rgb.data, width, height, stride, QImage.Format_RGB888)
+        img = QImage(rgb.data, width, height, stride, fmt)
         if img.isNull():
             return
         img._wd_rgb = rgb

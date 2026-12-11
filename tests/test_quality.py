@@ -3,13 +3,41 @@ from unittest.mock import patch
 
 import numpy as np
 from PySide6.QtCore import QSize
+from PySide6.QtGui import QColor, QImage
+from PySide6.QtWidgets import QApplication
 
 from wd.wd_capture import AdaptiveQuality, PRESETS, ScreenCapture
 from wd.wd_codec import H264Decoder, H264Encoder
-from wd.wd_ui import _display_target
+from wd.wd_session import ClientSession
+from wd.wd_ui import RemoteWindow, _display_target
 
 
 class QualityTests(unittest.TestCase):
+    def test_fullscreen_fills_all_uncovered_pixels_black(self):
+        class TestWindow(RemoteWindow):
+            def _start_key_grab(self):
+                pass
+
+        app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
+        client = ClientSession(None, {"id": "peer"}, quality="qhd60")
+        window = TestWindow(client, {"id": "peer"}, None, {"w": 640, "h": 480})
+        try:
+            window.toggle_fullscreen()
+            app.processEvents()
+            for width, height, zoom in ((400, 240, "one"), (480, 1080, "fit")):
+                window.zoom = zoom
+                window.canvas = QImage(width, height, QImage.Format_RGB32)
+                window.canvas.fill(QColor("#306090"))
+                window.update_view()
+                app.processEvents()
+                shot = window.scroll.viewport().grab().toImage()
+                y = shot.height() // 2
+                self.assertEqual(shot.pixelColor(2, y), QColor("black"))
+                self.assertEqual(shot.pixelColor(shot.width() - 3, y), QColor("black"))
+                self.assertEqual(shot.pixelColor(shot.width() // 2, y), QColor("#306090"))
+        finally:
+            window.close()
+
     def test_qos_distinguishes_stable_latency_from_persistent_congestion(self):
         with patch("wd.wd_capture.time.monotonic", return_value=0) as clock:
             qos = AdaptiveQuality("qhd60")
@@ -72,12 +100,18 @@ class QualityTests(unittest.TestCase):
             crf=preset["crf"], chroma=preset["chroma"],
         )
         decoder = H264Decoder()
+        display_decoder = H264Decoder(display_bgra=True)
         try:
-            [decoded] = decoder.decode(encoder.encode(source).data)
+            packet = encoder.encode(source).data
+            [decoded] = decoder.decode(packet)
+            [display] = display_decoder.decode(packet)
             self.assertEqual(decoder.chroma, "4:4:4")
         finally:
+            display_decoder.close()
             decoder.close()
             encoder.close()
         edges = np.s_[24:156, 48:272, :]
         error = np.abs(decoded[edges].astype(np.int16) - source[edges]).mean()
         self.assertLess(error, 5)
+        np.testing.assert_array_equal(display[:, :, :3], decoded[:, :, ::-1])
+        self.assertTrue(np.all(display[:, :, 3] == 255))
