@@ -75,6 +75,18 @@ def _capture():
     return wd_capture
 
 
+def _cursor_image(payload):
+    image = QImage.fromData(payload)
+    if image.isNull():
+        return None
+    if image.hasAlphaChannel():
+        alpha = image.convertToFormat(QImage.Format_Alpha8)
+        if not any(max(alpha.constScanLine(row)[:alpha.width()]) >= 32
+                   for row in range(alpha.height())):
+            return None
+    return image
+
+
 def _tune_tcp(sock):
     """关掉 Nagle：键鼠是高频小包，攒包会让远端操作明显发涩。"""
     try:
@@ -707,6 +719,9 @@ class ClientHandler:
             else:
                 self._slow_streak = self._fast_streak = 0
             if self._slow_streak >= 2:
+                rgb_limited = (self.quality == "qhd60" and self.encoder.name == "libx264rgb"
+                               and self.enc_ema >= max(self.grab_ema, self.send_ema, budget * 0.75))
+                can_encode_faster = not self.encoder.fast and not self.encoder.hardware
                 if self.family == "hevc" and not self.encoder.hardware and not self.force_codec:
                     # 先用 H.264 降低编码负载，保持分辨率。
                     self.force_codec = "libx264"
@@ -718,6 +733,10 @@ class ClientHandler:
                             pass
                     self._slow_streak = 0
                     self.server.log.emit("H.265 编码跟不上帧率，改用 H.264（保持分辨率）")
+                elif can_encode_faster and (rgb_limited or self._effective_fps() <= 30):
+                    self.encode_fast = True
+                    self._slow_streak = 0
+                    self.server.log.emit("编码耗时偏高，切换快速预设并保留分辨率和色度")
                 elif self._effective_fps() > 30:
                     # 降帧率比降分辨率划算得多：1080p@30 比放大后的 1440×810 清楚。
                     current = self._effective_fps()
@@ -725,17 +744,6 @@ class ClientHandler:
                     self._slow_streak = 0
                     self.server.log.emit(
                         f"编码跟不上，帧率上限 {current} → {self.fps_cap} FPS（保持分辨率）")
-                elif not self.encoder.fast and not self.encoder.hardware:
-                    # 换更快的编码预设，画质略降但分辨率不变，比放大 540p 清楚得多。
-                    self.encode_fast = True
-                    old, self.encoder = self.encoder, None
-                    if old:
-                        try:
-                            old.close()
-                        except Exception:
-                            pass
-                    self._slow_streak = 0
-                    self.server.log.emit("编码跟不上帧率，改用更快预设（保持分辨率）")
                 elif self._effective_fps() > 15:
                     self.fps_cap = max(15, self._effective_fps() - 5)
                     self._slow_streak = 0
@@ -1719,8 +1727,7 @@ class ClientSession(QObject):
                     self.mode = "H.265" if codec == "hevc" else "H.264"
                     self.log.emit(f"编码格式切换为 {self.mode}")
             elif typ == "CURSOR_IMG":
-                img = QImage.fromData(payload)
-                self.cursor_sprite = None if img.isNull() else img
+                self.cursor_sprite = _cursor_image(payload)
                 self.cursor_kind = str(meta.get("kind", ""))
                 try:
                     self.cursor_hot = (int(meta.get("hx", 0) or 0),

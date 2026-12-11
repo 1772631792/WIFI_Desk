@@ -1,8 +1,11 @@
 import socket
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
 from wd import wd_input
@@ -12,6 +15,50 @@ from wd.wd_ui import RemoteWindow
 
 
 class InputFocusTests(unittest.TestCase):
+    def test_session_controls_pause_input_save_source_frame_and_retry_once(self):
+        class TestWindow(RemoteWindow):
+            def _start_key_grab(self):
+                pass
+
+        app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
+        client = ClientSession(None, {"id": "peer"})
+        client.connected_flag = True
+        main = SimpleNamespace(reconnect_client=lambda *_: True)
+        window = TestWindow(client, {"id": "peer"}, None, {"w": 640, "h": 480}, main)
+        try:
+            window.activateWindow()
+            app.processEvents()
+            with patch.object(client, "send_input") as sent:
+                self.assertTrue(window._accepts_input())
+                window._handle_remote_key(0x41, True)
+                window.input_btn.click()
+                self.assertFalse(window._accepts_input())
+                self.assertFalse(window._accepts_keyboard())
+                sent.assert_called_with({"a": "reset"})
+                window.input_btn.click()
+                self.assertTrue(window._accepts_keyboard())
+
+            window.canvas = QImage(640, 480, QImage.Format_RGB32)
+            window.canvas.fill(QColor("#306090"))
+            with tempfile.TemporaryDirectory() as directory:
+                path = str(Path(directory) / "capture.png")
+                with patch("wd.wd_ui.QFileDialog.getSaveFileName", return_value=(path, "")):
+                    window.save_snapshot()
+                shot = QImage(path)
+                self.assertEqual(shot.size(), window.canvas.size())
+                self.assertEqual(shot.pixelColor(0, 0), QColor("#306090"))
+
+            client.connected_flag = False
+            client.disconnected.emit("test")
+            self.assertTrue(window.reconnect_timer.isActive())
+            with patch.object(main, "reconnect_client", return_value=True) as retry:
+                window.reconnect_now.click()
+                window._try_reconnect()
+                retry.assert_called_once()
+                self.assertFalse(window.reconnect_timer.isActive())
+        finally:
+            window.close()
+
     def test_click_wakes_capture_and_echoes_probe_without_waking_on_hover(self):
         handler = ClientHandler(SimpleNamespace(config={}), None, ("127.0.0.1", 0))
         with patch.object(handler, "_send") as sender:

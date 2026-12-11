@@ -1,16 +1,32 @@
 import unittest
 
 import numpy as np
-from PySide6.QtCore import Qt, QPointF
-from PySide6.QtGui import QImage
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt, QPointF
+from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
 from wd.wd_cursor import _sprite_from_backgrounds
-from wd.wd_session import ClientSession
+from wd.wd_session import ClientSession, _cursor_image
 from wd.wd_ui import RemoteWindow
 
 
 class CursorTests(unittest.TestCase):
+    def test_transparent_cursor_images_are_unusable(self):
+        source = QImage(31, 31, QImage.Format_ARGB32)
+
+        def png():
+            data = QByteArray()
+            buffer = QBuffer(data)
+            self.assertTrue(buffer.open(QIODevice.WriteOnly))
+            self.assertTrue(source.save(buffer, "PNG"))
+            buffer.close()
+            return bytes(data)
+
+        source.fill(QColor(255, 255, 255, 0))
+        self.assertIsNone(_cursor_image(png()))
+        source.setPixelColor(12, 12, QColor(0, 0, 0, 255))
+        self.assertIsNotNone(_cursor_image(png()))
+
     def test_invert_cursor_gets_contrasting_outline(self):
         black = np.zeros((5, 5, 4), np.uint8)
         white = np.full((5, 5, 4), 255, np.uint8)
@@ -42,6 +58,9 @@ class CursorTests(unittest.TestCase):
             self.assertIsNone(window._cursor_rect)
             self.assertEqual(window.native_pos(QPointF(490, 290)), (0.5, 0.5))
 
+            client.cursor_kind = "cross"
+            window.on_cursor_moved()
+            self.assertEqual(window.view.cursor().shape(), Qt.CrossCursor)
             client.cursor_kind = ""
             window.on_cursor_moved()
             self.assertEqual(window.view.cursor().shape(), Qt.ArrowCursor)

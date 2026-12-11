@@ -46,14 +46,17 @@ class BITMAPINFOHEADER(ctypes.Structure):
 
 
 _cache = {"handle": None, "sprite": None, "hot": (0, 0), "at": 0.0}
-_text_cursor = None
+_native_cursor_kinds = {}
 
 if _user32 and _gdi32:
     _HANDLE = ctypes.c_void_p
     _user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
     _user32.LoadCursorW.argtypes = [_HANDLE, _HANDLE]
     _user32.LoadCursorW.restype = _HANDLE
-    _text_cursor = _user32.LoadCursorW(None, 32513)  # IDC_IBEAM
+    for resource, kind in ((32513, "text"), (32515, "cross")):  # IDC_IBEAM / IDC_CROSS
+        handle = _user32.LoadCursorW(None, resource)
+        if handle:
+            _native_cursor_kinds[handle] = kind
     _user32.GetIconInfo.argtypes = [_HANDLE, ctypes.POINTER(ICONINFO)]
     _user32.GetDC.argtypes = [_HANDLE]
     _user32.GetDC.restype = _HANDLE
@@ -142,7 +145,7 @@ def _read_sprite(handle):
         if on_white is None:
             return None
         sprite = _sprite_from_backgrounds(on_black, on_white)
-        if not sprite[:, :, 3].any():
+        if sprite[:, :, 3].max() < 32:
             return None
         return sprite, (int(info.xHotspot), int(info.yHotspot))
     finally:
@@ -204,7 +207,7 @@ def state():
     handle = int(info.hCursor or 0)
     if not visible or not handle:
         return handle, None, (0, 0), point, False, ""
-    kind = "text" if handle == _text_cursor else ""
+    kind = _native_cursor_kinds.get(handle, "")
     parsed = _sprite_cached(handle)
     if parsed is None:
         return handle, None, (0, 0), point, True, kind

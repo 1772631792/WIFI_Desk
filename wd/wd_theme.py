@@ -319,12 +319,11 @@ def qss(theme: str) -> str:
         font-size: 13px;
     }}
     QFrame#miniBar QPushButton:hover {{ background: {t['elevated']}; }}
-    QLabel#statusOverlay {{
+    QFrame#statusOverlay {{
         background: rgba(10, 14, 20, 220);
         color: {t['text']};
         border: 1px solid {t['border_strong']};
         border-radius: 12px;
-        padding: 16px;
     }}
     QToolTip {{
         background: {t['elevated']};

@@ -25,7 +25,7 @@ QUALITY_TIPS = [
     "原分辨率 4:4:4，目标 60 FPS；负载较高时优先保清晰度",
     "目标 30 FPS，静止文字用无损图块，大范围滚动用 4:4:4",
     "原分辨率 4:4:4，目标 30 FPS，低压缩，适合设计和小字",
-    "最高 1920×1080，目标 60 FPS，4:4:4 保留小字和彩色边缘",
+    "最高 1920×1080，目标 60 FPS，4:4:4；2K/4K 原画请选择自动或清晰优先",
     "目标 60 FPS，优先硬件编码，适合频繁滚动和快速操作",
     "最高 1280×720，15 FPS，低带宽和 CPU 开销",
 ]
@@ -538,6 +538,7 @@ class RemoteWindow(QWidget):
         self._down_vks = set()
         self._down_buttons = set()
         self._input_sent = False
+        self._view_only = False
         self._key_queue = collections.deque()
         self._key_lock = threading.Lock()
         self._queue_keys = False
@@ -546,6 +547,7 @@ class RemoteWindow(QWidget):
         self._key_timer.setInterval(8)
         self._key_timer.timeout.connect(self._drain_keys)
         self.reconnect_attempts = 0
+        self._reconnect_inflight = False
         self.reconnect_timer = QTimer(self)
         self.reconnect_timer.setSingleShot(True)
         self.reconnect_timer.timeout.connect(self._try_reconnect)
@@ -669,9 +671,13 @@ class RemoteWindow(QWidget):
         self.transfer_label = QLabel("")
         self.transfer_label.setObjectName("subtext")
         self.transfer_label.hide()
-        free_btn = QPushButton("释放键鼠")
-        free_btn.setObjectName("ghost")
-        free_btn.clicked.connect(self.release_all)
+        self.input_btn = QPushButton("只看")
+        self.input_btn.setObjectName("ghost")
+        self.input_btn.clicked.connect(self._toggle_view_only)
+        snapshot_btn = QPushButton("截图")
+        snapshot_btn.setObjectName("ghost")
+        snapshot_btn.setToolTip("将当前远端画面保存为 PNG")
+        snapshot_btn.clicked.connect(self.save_snapshot)
         self.full_btn = QPushButton("全屏")
         self.full_btn.setObjectName("ghost")
         self.full_btn.setToolTip("全屏时系统快捷键发给远端；紧急释放：Ctrl+Alt+Shift+Q")
@@ -679,7 +685,7 @@ class RemoteWindow(QWidget):
         close_btn = QPushButton("断开")
         close_btn.setObjectName("danger")
         close_btn.clicked.connect(self.close)
-        for widget in (stats_btn, file_btn, self.transfer_label, free_btn,
+        for widget in (stats_btn, file_btn, self.transfer_label, self.input_btn, snapshot_btn,
                        self.full_btn, close_btn):
             bar.addWidget(widget)
         self.toolbar_timer = QTimer(self)
@@ -696,6 +702,12 @@ class RemoteWindow(QWidget):
         mini_row.setSpacing(4)
         self.mini_label = QLabel("已连接")
         mini_row.addWidget(self.mini_label)
+        self.mini_input_btn = QPushButton("只看")
+        self.mini_input_btn.clicked.connect(self._toggle_view_only)
+        mini_row.addWidget(self.mini_input_btn)
+        mini_snapshot = QPushButton("截图")
+        mini_snapshot.clicked.connect(self.save_snapshot)
+        mini_row.addWidget(mini_snapshot)
         mini_exit = QPushButton("退出全屏")
         mini_exit.setToolTip("Esc 已转发给远端；紧急释放键盘：Ctrl+Alt+Shift+Q")
         mini_exit.clicked.connect(self.toggle_fullscreen)
@@ -718,9 +730,18 @@ class RemoteWindow(QWidget):
         self.scroll.setStyleSheet("QScrollArea, #remoteViewport { background:#000; border:none; }")
         self.scroll.viewport().installEventFilter(self)
         root.addWidget(self.scroll, 1)
-        self.status_overlay = QLabel("连接中断，正在重连…", self)
+        self.status_overlay = QFrame(self)
         self.status_overlay.setObjectName("statusOverlay")
-        self.status_overlay.setAlignment(Qt.AlignCenter)
+        overlay_layout = QVBoxLayout(self.status_overlay)
+        overlay_layout.setContentsMargins(16, 12, 16, 12)
+        self.reconnect_label = QLabel("连接中断")
+        self.reconnect_label.setTextFormat(Qt.PlainText)
+        self.reconnect_label.setAlignment(Qt.AlignCenter)
+        self.reconnect_label.setWordWrap(True)
+        self.reconnect_now = QPushButton("立即重连")
+        self.reconnect_now.clicked.connect(self._try_reconnect)
+        overlay_layout.addWidget(self.reconnect_label)
+        overlay_layout.addWidget(self.reconnect_now, 0, Qt.AlignCenter)
         self.status_overlay.hide()
 
         self.stats_panel = QFrame()
@@ -757,10 +778,11 @@ class RemoteWindow(QWidget):
         if self.status_overlay.isVisible():
             rect = self.scroll.geometry()
             width = min(420, max(240, rect.width() - 48))
+            height = max(108, self.status_overlay.sizeHint().height())
             self.status_overlay.setGeometry(
                 rect.x() + (rect.width() - width) // 2,
-                rect.y() + (rect.height() - 84) // 2,
-                width, 84,
+                rect.y() + (rect.height() - height) // 2,
+                width, height,
             )
 
     def set_frame(self):
@@ -897,6 +919,8 @@ class RemoteWindow(QWidget):
             self._cursor_key = key
             if kind == "text":
                 self.view.setCursor(Qt.IBeamCursor)
+            elif kind == "cross":
+                self.view.setCursor(Qt.CrossCursor)
             elif local and sprite is not None:
                 self.view.setCursor(QCursor(QPixmap.fromImage(sprite), *hot))
             else:
@@ -965,6 +989,32 @@ class RemoteWindow(QWidget):
         self.view.clearFocus()
         self._suspend_input()
 
+    def _toggle_view_only(self):
+        self._view_only = not self._view_only
+        label = "恢复控制" if self._view_only else "只看"
+        self.input_btn.setText(label)
+        self.mini_input_btn.setText(label)
+        if self._view_only:
+            self.release_all()
+        else:
+            self.view.setFocus()
+            self._update_grab_active()
+        self._apply_cursor_mode()
+        if self.isFullScreen():
+            self._peek_toolbar()
+
+    def save_snapshot(self):
+        frame = self.canvas
+        if frame.isNull():
+            QMessageBox.information(self, "截图", "还没有收到远端画面。")
+            return
+        suggested = time.strftime("WiFiDesk-%Y%m%d-%H%M%S.png")
+        path, _ = QFileDialog.getSaveFileName(self, "保存远端截图", suggested, "PNG 图片 (*.png)")
+        if path and not path.lower().endswith(".png"):
+            path += ".png"
+        if path and not frame.save(path, "PNG"):
+            QMessageBox.warning(self, "截图", "截图保存失败，请检查目标位置是否可写。")
+
     def _send_input(self, event):
         self._input_sent = True
         self.client.send_input(event)
@@ -983,7 +1033,7 @@ class RemoteWindow(QWidget):
             self.client.send_input({"a": "reset"})
 
     def _accepts_input(self):
-        return (self.isVisible() and not self.isMinimized() and self.isActiveWindow()
+        return (not self._view_only and self.isVisible() and not self.isMinimized() and self.isActiveWindow()
                 and self.client.alive and self.client.connected_flag)
 
     def _accepts_keyboard(self):
@@ -1147,6 +1197,7 @@ class RemoteWindow(QWidget):
             return
         self.reconnect_timer.stop()
         self.reconnect_attempts = 0
+        self._reconnect_inflight = False
         self.status_overlay.hide()
         if all(self.client.remote_size):
             self.remote_size = self.client.remote_size
@@ -1157,10 +1208,12 @@ class RemoteWindow(QWidget):
         if self.sender() is not self.client or not self.isVisible() or self.client.manual:
             return
         self._suspend_input()
+        self._reconnect_inflight = False
         delay_ms = min(2000 * (2 ** min(self.reconnect_attempts, 4)), 30000)
         self.reconnect_attempts += 1
-        self.status_overlay.setText(
+        self.reconnect_label.setText(
             f"连接中断：{reason}\n{delay_ms // 1000} 秒后自动重连…")
+        self.reconnect_now.setEnabled(True)
         self.status_overlay.show()
         self.status_overlay.raise_()
         self._place_overlay()
@@ -1190,11 +1243,17 @@ class RemoteWindow(QWidget):
         client.cursor_moved.connect(self.on_cursor_moved)
 
     def _try_reconnect(self):
-        if not self.isVisible() or self.client.manual:
+        if (not self.isVisible() or self.client.manual or self.client.connected_flag
+                or self._reconnect_inflight):
             return
-        self.status_overlay.setText("正在自动重连…")
+        self.reconnect_timer.stop()
+        self._reconnect_inflight = True
+        self.reconnect_now.setEnabled(False)
+        self.reconnect_label.setText("正在重连…")
         if self.main is not None:
-            self.main.reconnect_client(self.device, self.client)
+            if not self.main.reconnect_client(self.device, self.client):
+                self._reconnect_inflight = False
+                self.reconnect_label.setText("这个会话已被替换，请从设备列表重新连接。")
         else:
             client = ClientSession(self.config, self.device, self.client.quality,
                                    resume_token=self.client.resume_token)
@@ -1545,14 +1604,15 @@ class MainWindow(QWidget):
 
     def reconnect_client(self, device, old_client):
         if self.client is not old_client:
-            return
+            return False
         latest = self.devices.get(device["id"])
         if latest and latest.get("fp") == device.get("fp"):
             device = latest
         for window in self.remote_windows:
             if window.client is old_client and window.isVisible():
                 self.on_connect(device, window, resume_token=old_client.resume_token)
-                return
+                return True
+        return False
 
     def on_disconnected(self, reason):
         if self.sender() is not self.client:

@@ -248,11 +248,11 @@ class H264Encoder:
             self.name, self.hardware, self.options, self.family = select_encoder(
                 self.width, self.height, self.fps, self.bitrate, self.crf, family,
                 sample, self.chroma, prefer_hardware)
-        # 编码跟不上时先换 ultrafast（保住分辨率），比直接降分辨率观感好得多。
+        # RGB 的快速档保留更多压缩工具，减少滚动时的瞬时码率。
         self.fast = bool(fast and self.name in _444_CODECS)
         if self.fast:
             self.options = dict(self.options)
-            self.options["preset"] = "ultrafast"
+            self.options["preset"] = "superfast" if self.name == "libx264rgb" else "ultrafast"
         self.ctx = _open_encoder(self.name, self.options, self.width, self.height,
                                  self.fps, self.bitrate, max(1, self.fps), self.crf,
                                  self.chroma)
