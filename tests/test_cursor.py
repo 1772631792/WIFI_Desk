@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt, QPointF
@@ -67,6 +69,16 @@ class CursorTests(unittest.TestCase):
 
             client.cursor_sprite = QImage(32, 32, QImage.Format_ARGB32)
             client.cursor_pos = (1280, 720)
+            window.on_cursor_moved()
+            self.assertEqual(window.view.cursor().shape(), Qt.ArrowCursor)
+
+            with patch.object(client, "send_input") as send:
+                window._down_buttons.add("left")
+                window.mouse_release(SimpleNamespace(button=lambda: Qt.LeftButton,
+                                                     position=lambda: QPointF(1200, 290)))
+                self.assertEqual([call.args[0] for call in send.call_args_list], [
+                    {"a": "move", "nx": 1.0, "ny": 0.5}, {"a": "up", "button": "left"},
+                ])
             window._set_pointer_over_frame(False)
             self.assertEqual((window._cursor_rect.x(), window._cursor_rect.y()), (490, 290))
         finally:

@@ -15,6 +15,19 @@ from wd.wd_ui import RemoteWindow
 
 
 class InputFocusTests(unittest.TestCase):
+    def test_drag_uses_uncoalesced_windows_movements_until_release(self):
+        state = wd_input.SessionInput()
+        with patch.object(wd_input, "_send", return_value=1) as send:
+            move = {"a": "move", "nx": 0.5, "ny": 0.5}
+            state.apply(move)
+            self.assertFalse(send.call_args.args[0].mi.dwFlags & wd_input.MOUSEEVENTF_MOVE_NOCOALESCE)
+            state.apply({"a": "down", "button": "left"})
+            state.apply(move)
+            self.assertTrue(send.call_args.args[0].mi.dwFlags & wd_input.MOUSEEVENTF_MOVE_NOCOALESCE)
+            state.apply({"a": "up", "button": "left"})
+            state.apply(move)
+            self.assertFalse(send.call_args.args[0].mi.dwFlags & wd_input.MOUSEEVENTF_MOVE_NOCOALESCE)
+
     def test_session_controls_pause_input_save_source_frame_and_retry_once(self):
         class TestWindow(RemoteWindow):
             def _start_key_grab(self):
@@ -37,6 +50,17 @@ class InputFocusTests(unittest.TestCase):
                 sent.assert_called_with({"a": "reset"})
                 window.input_btn.click()
                 self.assertTrue(window._accepts_keyboard())
+                window._handle_remote_key(0x41, True)
+
+                def launch(uri):
+                    self.assertFalse(window._accepts_keyboard())
+                    sent.assert_called_with({"a": "reset"})
+                    self.assertEqual(uri.scheme(), "ms-screenclip")
+                    return True
+
+                with patch("wd.wd_ui.QDesktopServices.openUrl", side_effect=launch) as opened:
+                    window._open_local_snipping()
+                opened.assert_called_once()
 
             window.canvas = QImage(640, 480, QImage.Format_RGB32)
             window.canvas.fill(QColor("#306090"))

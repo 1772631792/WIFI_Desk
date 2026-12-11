@@ -19,6 +19,7 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_MOVE_NOCOALESCE = 0x2000
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_EXTENDEDKEY = 0x0001
 
@@ -65,12 +66,13 @@ def screen_size():
     return _user32.GetSystemMetrics(0), _user32.GetSystemMetrics(1)
 
 
-def mouse_move(nx: float, ny: float):
-    sw, sh = screen_size()
+def mouse_move(nx: float, ny: float, dragging: bool = False):
     i = INPUT(type=INPUT_MOUSE)
     i.mi.dx = int(max(0.0, min(1.0, nx)) * 65535)
     i.mi.dy = int(max(0.0, min(1.0, ny)) * 65535)
     i.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE
+    if dragging:
+        i.mi.dwFlags |= MOUSEEVENTF_MOVE_NOCOALESCE
     return _send(i)
 
 
@@ -140,6 +142,9 @@ class SessionInput:
         if action == "reset":
             self.release()
             return False
+        if action == "move":
+            return bool(mouse_move(float(event.get("nx", 0)), float(event.get("ny", 0)),
+                                   dragging=bool(self.buttons)))
         if not inject(event):
             return False
         if action == "key":

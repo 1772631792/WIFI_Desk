@@ -53,7 +53,9 @@ if _user32 and _gdi32:
     _user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
     _user32.LoadCursorW.argtypes = [_HANDLE, _HANDLE]
     _user32.LoadCursorW.restype = _HANDLE
-    for resource, kind in ((32513, "text"), (32515, "cross")):  # IDC_IBEAM / IDC_CROSS
+    for resource, kind in ((32513, "text"), (32515, "cross"), (32649, "hand"),
+                           (32644, "size_we"), (32645, "size_ns"),
+                           (32642, "size_nwse"), (32643, "size_nesw")):
         handle = _user32.LoadCursorW(None, resource)
         if handle:
             _native_cursor_kinds[handle] = kind

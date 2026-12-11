@@ -235,6 +235,7 @@ class ClientHandler:
         self.capture.params = self.qos.params
         self.capture_lock = threading.Lock()
         self._black_notified = False
+        self._input_blocked_at = 0.0
         self.resume_token = ""
         self.peer_rtt = 0.0
         self.peer_rtt_at = 0.0
@@ -1039,9 +1040,8 @@ class ClientHandler:
                 if not self._black_notified:
                     self.server.log.emit("采集到黑屏：被控端可能锁屏、切换用户或运行在非交互桌面")
                     self._black_notified = True
-                time.sleep(0.5)
-                continue
-            self._black_notified = False
+            else:
+                self._black_notified = False
             if media and not self.tile_mode:
                 if not self._send_video(screen, cur):
                     break
@@ -1159,8 +1159,14 @@ class ClientHandler:
                         event = wd_input.decode_event(payload)
                     else:
                         event = json.loads(payload.decode("utf-8"))
-                    if event and remote_input.apply(event):
-                        self._on_input_applied(event, meta)
+                    if event:
+                        if remote_input.apply(event):
+                            self._on_input_applied(event, meta)
+                        elif event.get("a") in ("down", "up", "key"):
+                            now = time.monotonic()
+                            if now - self._input_blocked_at > 2.0:
+                                self._input_blocked_at = now
+                                self._send("INPUT_BLOCKED", priority=True)
                 except Exception:
                     pass
             elif typ == "PING":
@@ -1710,6 +1716,8 @@ class ClientSession(QObject):
                     elapsed = time.perf_counter_ns() - probe
                     if 0 <= elapsed <= 10_000_000_000:
                         self.input_ack_ms = round(elapsed / 1_000_000, 1)
+            elif typ == "INPUT_BLOCKED":
+                self.log.emit("被控端 Windows 未接收键鼠输入，请检查当前软件的运行权限")
             elif typ == "MEDIA_OFF":
                 self._stop_media()
                 self.mode = "图块回退"

@@ -5,12 +5,12 @@ import os
 import threading
 import time
 
-from PySide6.QtCore import Qt, QEvent, QPointF, QRect, QSize, QRectF, Signal, QTimer, QPropertyAnimation
-from PySide6.QtGui import QImage, QPixmap, QColor, QCursor, QGuiApplication, QPainter, QRegion
+from PySide6.QtCore import Qt, QEvent, QPointF, QRect, QSize, QRectF, Signal, QTimer, QPropertyAnimation, QUrl
+from PySide6.QtGui import QImage, QPixmap, QColor, QCursor, QDesktopServices, QGuiApplication, QPainter, QRegion
 from PySide6.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
     QScrollArea, QFrame, QComboBox, QCheckBox, QSpinBox, QLineEdit,
-    QDialog, QDialogButtonBox, QTextEdit, QSizePolicy, QMessageBox, QFileDialog,
+    QDialog, QDialogButtonBox, QTextEdit, QSizePolicy, QMessageBox, QFileDialog, QMenu,
 )
 
 from . import wd_theme
@@ -674,10 +674,8 @@ class RemoteWindow(QWidget):
         self.input_btn = QPushButton("只看")
         self.input_btn.setObjectName("ghost")
         self.input_btn.clicked.connect(self._toggle_view_only)
-        snapshot_btn = QPushButton("截图")
+        snapshot_btn = self._snapshot_button()
         snapshot_btn.setObjectName("ghost")
-        snapshot_btn.setToolTip("将当前远端画面保存为 PNG")
-        snapshot_btn.clicked.connect(self.save_snapshot)
         self.full_btn = QPushButton("全屏")
         self.full_btn.setObjectName("ghost")
         self.full_btn.setToolTip("全屏时系统快捷键发给远端；紧急释放：Ctrl+Alt+Shift+Q")
@@ -705,9 +703,8 @@ class RemoteWindow(QWidget):
         self.mini_input_btn = QPushButton("只看")
         self.mini_input_btn.clicked.connect(self._toggle_view_only)
         mini_row.addWidget(self.mini_input_btn)
-        mini_snapshot = QPushButton("截图")
-        mini_snapshot.clicked.connect(self.save_snapshot)
-        mini_row.addWidget(mini_snapshot)
+        self.mini_snapshot = self._snapshot_button()
+        mini_row.addWidget(self.mini_snapshot)
         mini_exit = QPushButton("退出全屏")
         mini_exit.setToolTip("Esc 已转发给远端；紧急释放键盘：Ctrl+Alt+Shift+Q")
         mini_exit.clicked.connect(self.toggle_fullscreen)
@@ -842,12 +839,14 @@ class RemoteWindow(QWidget):
                                         and self.native_pos(self.view.mapFromGlobal(QCursor.pos())) is not None)
             self._apply_cursor_mode()
 
-    def native_pos(self, pos):
+    def native_pos(self, pos, clamp=False):
         width, height = self._shown_size
         if not width or not height:
             return None
         x = (pos.x() - self.offset[0]) / width
         y = (pos.y() - self.offset[1]) / height
+        if clamp:
+            return max(0.0, min(x, 1.0)), max(0.0, min(y, 1.0))
         if not (0 <= x < 1 and 0 <= y < 1):
             return None
         return x, y
@@ -870,6 +869,9 @@ class RemoteWindow(QWidget):
     def mouse_release(self, event):
         button = {Qt.LeftButton: "left", Qt.RightButton: "right", Qt.MiddleButton: "middle"}.get(event.button())
         if button in self._down_buttons and self._accepts_input():
+            pos = self.native_pos(event.position(), clamp=True)
+            if pos is not None:
+                self._send_input({"a": "move", "nx": pos[0], "ny": pos[1]})
             self._down_buttons.discard(button)
             self._send_input({"a": "up", "button": button})
 
@@ -881,6 +883,8 @@ class RemoteWindow(QWidget):
         # 全屏时只有把指针移到屏幕顶部才浮现小胶囊，平时完全让出画面
         if self.isFullScreen() and event.position().y() <= 4:
             self._peek_toolbar()
+        if pos is None and self._down_buttons:
+            pos = self.native_pos(event.position(), clamp=True)
         if pos:
             self._send_input({"a": "move", "nx": pos[0], "ny": pos[1]})
 
@@ -914,17 +918,14 @@ class RemoteWindow(QWidget):
         sprite = self.client.cursor_sprite if self.client.cursor_on else None
         kind = self.client.cursor_kind if local and self.client.cursor_on else ""
         hot = self.client.cursor_hot
-        key = (kind, sprite.cacheKey(), hot) if local and sprite is not None else (kind,)
-        if key != self._cursor_key:
-            self._cursor_key = key
-            if kind == "text":
-                self.view.setCursor(Qt.IBeamCursor)
-            elif kind == "cross":
-                self.view.setCursor(Qt.CrossCursor)
-            elif local and sprite is not None:
-                self.view.setCursor(QCursor(QPixmap.fromImage(sprite), *hot))
-            else:
-                self.view.setCursor(Qt.ArrowCursor)
+        shape = {
+            "text": Qt.IBeamCursor, "cross": Qt.CrossCursor, "hand": Qt.PointingHandCursor,
+            "size_we": Qt.SizeHorCursor, "size_ns": Qt.SizeVerCursor,
+            "size_nwse": Qt.SizeFDiagCursor, "size_nesw": Qt.SizeBDiagCursor,
+        }.get(kind, Qt.ArrowCursor)
+        if shape != self._cursor_key:
+            self._cursor_key = shape
+            self.view.setCursor(shape)
 
         previous, self._cursor_rect = self._cursor_rect, None
         if not local and sprite is not None and all(self._shown_size) and not self.isMinimized():
@@ -1002,6 +1003,19 @@ class RemoteWindow(QWidget):
         self._apply_cursor_mode()
         if self.isFullScreen():
             self._peek_toolbar()
+
+    def _snapshot_button(self):
+        button = QPushButton("截图")
+        menu = QMenu(button)
+        menu.addAction("保存远端画面", self.save_snapshot)
+        menu.addAction("启动本机截图工具", self._open_local_snipping)
+        button.setMenu(menu)
+        return button
+
+    def _open_local_snipping(self):
+        self.release_all()
+        if not QDesktopServices.openUrl(QUrl("ms-screenclip://capture/image")):
+            QMessageBox.information(self, "本机截图", "可先切到「只看」，再使用本机截图快捷键。")
 
     def save_snapshot(self):
         frame = self.canvas
@@ -1121,7 +1135,10 @@ class RemoteWindow(QWidget):
 
     def _hide_fullscreen_toolbar(self):
         if self.isFullScreen():
-            self.mini_bar.hide()
+            if self.mini_snapshot.menu().isVisible():
+                self.toolbar_timer.start(2200)
+            else:
+                self.mini_bar.hide()
 
     def _min_canvas_fits(self, width: int, height: int) -> bool:
         if not self.canvas.isNull():
