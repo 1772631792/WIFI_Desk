@@ -141,7 +141,7 @@ class MessageSender:
             self._cond.notify()
             return True
 
-    def send_input(self, payload: bytes, reset: bool = False) -> bool:
+    def send_input(self, payload: bytes, reset: bool = False, probe: int = 0) -> bool:
         with self._cond:
             if not self.alive:
                 return False
@@ -151,7 +151,8 @@ class MessageSender:
                     item for item in self._priority_items
                     if item[0][0][0] != "INPUT2"
                 )
-            self._append_priority(([("INPUT2", payload, {})], False))
+            meta = {"probe": probe} if probe else {}
+            self._append_priority(([("INPUT2", payload, meta)], False))
             self._cond.notify()
             return True
 

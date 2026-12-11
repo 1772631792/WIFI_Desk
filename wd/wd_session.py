@@ -22,6 +22,8 @@ TILES_PER_MESSAGE = 128  # 留在现有协议的 8 KiB 消息头限制内
 MEDIA_GRACE = 5.0        # 首帧送达前允许的协商时间
 MEDIA_ACK_TIMEOUT = 3.0  # 超过该时长没有媒体确认就回退图块
 MEDIA_ACTIVE_GAP = 1.5  # 静止后重新开始发送时，给媒体确认一个完整的观察周期
+INPUT_CAPTURE_WINDOW = 0.080
+INPUT_CAPTURE_INTERVAL = 1.0 / 60
 # 仅混合档在连续静止后恢复无损图块。
 REFINE_IDLE = 0.45
 CURSOR_INTERVAL = 0.012   # 指针位置查询间隔（约 80Hz，只发变化）
@@ -258,6 +260,7 @@ class ClientHandler:
         self._grab_backend = ""
         self._grab_backend_error = ""
         self._frame_ready = threading.Event()
+        self._capture_wake = threading.Event()
         self._refresh = threading.Event()
         self.media_lost = 0
         self.media_err = 0
@@ -913,12 +916,20 @@ class ClientHandler:
     def _capture_loop(self, screen):
         """采集独立成线程：抓屏和后面的差分/打包/编码流水化，互不阻塞。"""
         next_at = 0.0
+        last_capture = 0.0
+        responsive_until = 0.0
         while self.alive:
             now = time.perf_counter()
-            if now < next_at:
-                time.sleep(next_at - now)
+            if self._capture_wake.is_set():
+                self._capture_wake.clear()
+                responsive_until = now + INPUT_CAPTURE_WINDOW
+            responsive = now < responsive_until
+            due = min(next_at, last_capture + INPUT_CAPTURE_INTERVAL) if responsive else next_at
+            if now < due:
+                self._capture_wake.wait(due - now)
                 continue
             started = time.perf_counter()
+            last_capture = started
             try:
                 cur = screen.grab()
             except Exception as exc:
@@ -942,7 +953,7 @@ class ClientHandler:
             if self.transfer_active:
                 fps = min(fps, 8)
             interval = 1.0 / max(1, fps)
-            if started - next_at >= interval:
+            if responsive or started - next_at >= interval:
                 next_at = started
             next_at += interval
             if cur is None and time.perf_counter() >= next_at:
@@ -1140,8 +1151,8 @@ class ClientHandler:
                         event = wd_input.decode_event(payload)
                     else:
                         event = json.loads(payload.decode("utf-8"))
-                    if event:
-                        remote_input.apply(event)
+                    if event and remote_input.apply(event):
+                        self._on_input_applied(event, meta)
                 except Exception:
                     pass
             elif typ == "PING":
@@ -1202,6 +1213,14 @@ class ClientHandler:
             self.media_progress = now
             self.media_acked_once = True
 
+    def _on_input_applied(self, event, meta):
+        action = event.get("a")
+        if action != "move":
+            self._capture_wake.set()
+        probe = meta.get("probe")
+        if action == "up" and type(probe) is int and 0 < probe < 2**63:
+            self._send("INPUT_ACK", priority=True, probe=probe)
+
 
 class ClientSession(QObject):
     connected = Signal(dict)
@@ -1238,6 +1257,7 @@ class ClientSession(QObject):
         self.frames = 0
         self.bytes_frame = 0
         self.rtt_ms = 0.0
+        self.input_ack_ms = None
         self.mode = "-"
         self.last_seq = -1
         self.await_full = False
@@ -1300,7 +1320,9 @@ class ClientSession(QObject):
         blob = wd_input.encode_event(event)
         sender = self.sender
         if blob and self.alive and sender is not None:
-            sender.send_input(blob, reset=event.get("a") == "reset")
+            action = event.get("a")
+            probe = time.perf_counter_ns() if action == "up" else 0
+            sender.send_input(blob, reset=action == "reset", probe=probe)
         elif blob:
             self._send("INPUT2", blob, priority=True)
 
@@ -1674,6 +1696,12 @@ class ClientSession(QObject):
                 sent = float(meta.get("t", 0))
                 if sent:
                     self.rtt_ms = round((time.monotonic() - sent) * 1000, 1)
+            elif typ == "INPUT_ACK":
+                probe = meta.get("probe")
+                if type(probe) is int:
+                    elapsed = time.perf_counter_ns() - probe
+                    if 0 <= elapsed <= 10_000_000_000:
+                        self.input_ack_ms = round(elapsed / 1_000_000, 1)
             elif typ == "MEDIA_OFF":
                 self._stop_media()
                 self.mode = "图块回退"
@@ -1806,6 +1834,7 @@ class ClientSession(QObject):
             "fps": round(self.frames / elapsed, 1),
             "kbps": round((self.bytes_frame + media_bytes) * 8 / elapsed / 1000, 1),
             "rtt": self.rtt_ms,
+            "input_ack": self.input_ack_ms,
             "qos": self.qos_level,
             "qf": self.qf,
             "codec": self.codec_name,

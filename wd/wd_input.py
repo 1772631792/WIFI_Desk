@@ -139,9 +139,9 @@ class SessionInput:
         action = event.get("a")
         if action == "reset":
             self.release()
-            return
+            return False
         if not inject(event):
-            return
+            return False
         if action == "key":
             identity = (int(event["vk"]), bool(event.get("ext", False)))
             if event.get("down", True):
@@ -152,6 +152,7 @@ class SessionInput:
             self.buttons.add(event["button"])
         elif action == "up":
             self.buttons.discard(event["button"])
+        return True
 
     def release(self):
         for vk, extended in self.keys:

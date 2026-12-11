@@ -1130,12 +1130,14 @@ class RemoteWindow(QWidget):
         )
         dec = float(data.get("dec", 0) or 0)
         dec_txt = f"   解码 {dec:.0f} ms" if dec else ""
+        input_ack = data.get("input_ack")
+        input_txt = f"   点击确认 {input_ack:.1f} ms" if input_ack is not None else ""
         if self.isFullScreen():
             self.mini_label.setText(
                 f"{data.get('mode', '-')} · {data.get('fps', 0)} FPS · "
                 f"延迟 {data.get('rtt', 0)} ms")
         self.stat_text.setText(
-            f"FPS {data.get('fps', 0)}   RTT {data.get('rtt', 0)} ms   "
+            f"FPS {data.get('fps', 0)}   RTT {data.get('rtt', 0)} ms{input_txt}   "
             f"{data.get('kbps', 0)} kbps{dec_txt}   JPEG 质量 {qf or '-'}   "
             f"自适应 {qos_pct}%   {data.get('mode', '-')}{detail}"
         )

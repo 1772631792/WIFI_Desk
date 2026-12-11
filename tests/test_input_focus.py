@@ -1,16 +1,27 @@
 import socket
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication
 
 from wd import wd_input
 from wd.wd_protocol import MessageSender, recv_msg
-from wd.wd_session import ClientSession
+from wd.wd_session import ClientHandler, ClientSession
 from wd.wd_ui import RemoteWindow
 
 
 class InputFocusTests(unittest.TestCase):
+    def test_click_wakes_capture_and_echoes_probe_without_waking_on_hover(self):
+        handler = ClientHandler(SimpleNamespace(config={}), None, ("127.0.0.1", 0))
+        with patch.object(handler, "_send") as sender:
+            handler._on_input_applied({"a": "move"}, {})
+            self.assertFalse(handler._capture_wake.is_set())
+            sender.assert_not_called()
+            handler._on_input_applied({"a": "up", "button": "right"}, {"probe": 123})
+            self.assertTrue(handler._capture_wake.is_set())
+            sender.assert_called_once_with("INPUT_ACK", priority=True, probe=123)
+
     def test_pointer_moves_coalesce_without_crossing_clicks(self):
         outgoing, incoming = socket.socketpair()
         with outgoing, incoming:
