@@ -472,7 +472,7 @@ class ClientHandler:
             chroma = str(self.qos.params.get("chroma", "420"))
             codec_hint = str(self.qos.params.get("codec", "") or "")
             ew, eh = self._encode_size(cur.shape[1], cur.shape[0])
-        codec_hint = self.force_codec or codec_hint
+        codec_hint = codec_hint or self.force_codec
         try:
             stale = (self.encoder is None
                      or self.encoder.width != ew

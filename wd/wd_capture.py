@@ -35,11 +35,12 @@ PRESETS = {
     "clarity": {"tile": 64, "fps": 30, "quality": 96, "dynamic_ratio": 0.55,
                 "full_chroma": True, "zlib_level": 2, "bitrate": 40_000_000, "crf": 17,
                 "hybrid": False, "chroma": "444", "codec": "libx264rgb"},
-    # 1080P 超清（内部 key 保留 qhd60 兼容旧配置）：固定 1080p 输出，60 FPS，
-    # 高码率视频，不切无损图块，避免“静止清晰/运动发糊”来回跳。
+    # 1080P 超清（内部 key 保留 qhd60 兼容旧配置）：最高 1080p、目标 60 FPS。
+    # RGB 4:4:4 保留代码、终端和 ClearType 文字的彩色边缘。
     "qhd60": {"tile": 64, "fps": 60, "quality": 96, "dynamic_ratio": 0.55,
-              "full_chroma": True, "zlib_level": 1, "bitrate": 80_000_000, "crf": 16,
-              "hybrid": False, "chroma": "420", "max_width": 1920, "max_height": 1080},
+              "full_chroma": True, "zlib_level": 1, "bitrate": 80_000_000, "crf": 14,
+              "hybrid": False, "chroma": "444", "codec": "libx264rgb",
+              "max_width": 1920, "max_height": 1080},
     # 无损档：改走图块通道，RGB 原样压缩。H.264 的 4:2:0 会把 ClearType 的
     # 子像素彩边抹成一片灰，字看着就"糊"；办公场景宁可多占点带宽也要字是实的。
     "pixel": {"tile": 64, "fps": 24, "quality": 98, "dynamic_ratio": 0.95,
