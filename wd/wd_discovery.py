@@ -60,8 +60,10 @@ class LanInterface:
     @property
     def usable(self):
         ip = self.address.ip
-        return (self.state == "Preferred" and not ip.is_link_local and not ip.is_loopback
-                and not ip.is_unspecified)
+        # Duplicate 只是 Windows 的地址冲突提示（常因切换网络或 ARP 误报），网卡
+        # 仍能收发；把它排除会让同一 Wi-Fi 下的设备彻底互相发现不到。
+        return (self.state in ("Preferred", "Duplicate") and not ip.is_link_local
+                and not ip.is_loopback and not ip.is_unspecified)
 
     @property
     def broadcast(self):
@@ -118,12 +120,13 @@ def network_status(links):
     parts = []
     for wifi, name in ((True, "Wi-Fi"), (False, "网线")):
         matching = [link for link in links if link.wifi == wifi]
-        active = next((link for link in matching if link.usable), None)
         conflict = next((link for link in matching if link.state == "Duplicate"), None)
-        if active:
-            parts.append(f"{name} {active.ip}")
-        elif conflict:
+        active = next((link for link in matching
+                       if link.usable and link.state != "Duplicate"), None)
+        if conflict:
             parts.append(f"{name} {conflict.ip} 地址冲突")
+        elif active:
+            parts.append(f"{name} {active.ip}")
         elif matching and wifi:
             parts.append("Wi-Fi 无可用 IPv4")
     return " · ".join(parts) or "局域网无可用 IPv4"
