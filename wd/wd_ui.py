@@ -117,7 +117,9 @@ class DeviceRow(QWidget):
         info.setSpacing(3)
         name = QLabel(name_text)
         name.setStyleSheet("font-weight:600; font-size:16px;")
-        sub = QLabel(f"{self.device.get('ip', '')}:{self.device.get('port', '')}")
+        address = self.device.get("ip", "")
+        host = f"[{address}]" if ":" in address else address
+        sub = QLabel(f"{host}:{self.device.get('port', '')}")
         sub.setObjectName("subtext")
         info.addWidget(name)
         info.addWidget(sub)

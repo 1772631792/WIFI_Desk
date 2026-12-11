@@ -53,11 +53,16 @@ def _nack_prefix(prefix: bytes) -> bytes:
 
 class MediaTx:
     def __init__(self, peer_ip: str, peer_port: int, key: bytes, nonce_prefix: bytes,
-                 epoch: int = 1, bitrate: int = 8_000_000, sock=None):
-        self.peer = (peer_ip, int(peer_port))
+                 epoch: int = 1, bitrate: int = 8_000_000, sock=None, scope_id=0):
+        ipv6 = ":" in peer_ip
+        self.peer = ((peer_ip, int(peer_port), 0, scope_id) if ipv6 else (peer_ip, int(peer_port)))
         if sock is None:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.bind(("0.0.0.0", 0))
+            sock = socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.bind(("::" if ipv6 else "0.0.0.0", 0))
+            except OSError:
+                sock.close()
+                raise
         self.sock = sock
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8 * 1024 * 1024)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
@@ -251,12 +256,13 @@ class MediaRx:
         self.on_snapshot = on_snapshot
         self.on_keyframe = on_keyframe
         self.on_cursor = on_cursor
-        self.sock = sock or socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ipv6 = peer is not None and len(peer) == 4
+        self.sock = sock or socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)
         if sock is None:
-            self.sock.bind(("0.0.0.0", 0))
+            self.sock.bind(("::" if ipv6 else "0.0.0.0", 0))
         self.sock.setblocking(True)
-        self.peer = (peer[0], int(peer[1])) if peer else None
+        self.peer = (peer[0], int(peer[1]), *peer[2:]) if peer else None
         self.local_port = self.sock.getsockname()[1]
         self.running = True
         self.thread = None

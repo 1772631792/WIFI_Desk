@@ -1,4 +1,5 @@
 """被控端监听与主控端会话：认证、混合传输、输入与遥测。"""
+import ipaddress
 import json
 import os
 import secrets
@@ -101,14 +102,16 @@ class ServerSession(QObject):
             return
         enable_fine_timer()
         self.running = True
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        port = int(self.config.get("service_port", 47382))
+        dualstack = socket.has_dualstack_ipv6()
         try:
-            sock.bind(("0.0.0.0", int(self.config.get("service_port", 47382))))
-            sock.listen(4)
+            sock = socket.create_server(
+                ("::", port) if dualstack else ("0.0.0.0", port),
+                family=socket.AF_INET6 if dualstack else socket.AF_INET,
+                backlog=4, dualstack_ipv6=dualstack,
+            )
         except OSError as exc:
             self.running = False
-            sock.close()
             self.log.emit(f"远控监听端口不可用：{exc}")
             return
         sock.settimeout(0.4)
@@ -141,6 +144,10 @@ class ServerSession(QObject):
                 except OSError:
                     pass
                 continue
+            if len(addr) == 4:
+                mapped = ipaddress.IPv6Address(addr[0]).ipv4_mapped
+                if mapped:
+                    addr = (str(mapped), addr[1])
             handler = ClientHandler(self, conn, addr)
             with self.lock:
                 self.active = handler
@@ -389,7 +396,8 @@ class ClientHandler:
             self.media_epoch = secrets.randbelow(0x7FFFFFFF) + 1
             tx = wd_media.MediaTx(self.addr[0], int(peer_port), key, prefix,
                                   self.media_epoch,
-                                  bitrate=int(self.qos.params.get("bitrate", 8_000_000)))
+                                  bitrate=int(self.qos.params.get("bitrate", 8_000_000)),
+                                  scope_id=self.addr[3] if len(self.addr) == 4 else 0)
             tx.start_control(self._on_key_request)
             # 编码器在握手阶段就建好：既能把编码格式告诉主控端，也省掉首帧的选型延迟。
             fps = max(1, int(self.qos.base["fps"]))
@@ -1332,19 +1340,22 @@ class ClientSession(QObject):
             self.latest_frame = None
         return frame
 
-    def _reserve_media_socket(self) -> int:
+    def _reserve_media_socket(self, family=socket.AF_INET) -> int:
         """先绑定 UDP 端口再报给被控端，避免握手后还要二次协商。"""
+        sock = None
         try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock = socket.socket(family, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 * 1024 * 1024)
-            sock.bind(("0.0.0.0", 0))
+            sock.bind(("::" if family == socket.AF_INET6 else "0.0.0.0", 0))
         except OSError as exc:
+            if sock is not None:
+                sock.close()
             self.log.emit(f"UDP 端口预留失败，使用图块通道：{exc}")
             return 0
         self.media_sock = sock
         return int(sock.getsockname()[1])
 
-    def _start_media(self, ip: str, meta: dict, w: int, h: int):
+    def _start_media(self, peer, meta: dict, w: int, h: int):
         info = meta.get("media")
         sock, self.media_sock = self.media_sock, None
         if not isinstance(info, dict) or not info or sock is None:
@@ -1365,7 +1376,7 @@ class ClientSession(QObject):
             rx = wd_media.MediaRx(
                 key, nonce, w, h, epoch,
                 on_frame=self._on_media_rgb, on_snapshot=self._on_media_rgb,
-                on_keyframe=self._media_key, sock=sock, peer=(ip, port),
+                on_keyframe=self._media_key, sock=sock, peer=(peer[0], port, *peer[2:]),
                 codec=str(info.get("codec", "h264") or "h264"),
                 on_cursor=self._on_cursor)
             self.media_epoch = epoch
@@ -1443,12 +1454,8 @@ class ClientSession(QObject):
             self.sock = socket.create_connection((ip, port), timeout=5)
             # 手动 P2P 可能填的是域名；媒体通道要用实际解析出的 IP，避免
             # 每个 UDP 包重复解析或走到不同的 CDN/入口。
-            try:
-                peer_ip = self.sock.getpeername()[0]
-                if peer_ip:
-                    ip = peer_ip
-            except OSError:
-                pass
+            peer = self.sock.getpeername()
+            ip = f"{peer[0]}%{peer[3]}" if len(peer) == 4 and peer[3] else peer[0]
             if not self.alive:
                 return
             self.sock.settimeout(5.0)
@@ -1477,7 +1484,7 @@ class ClientSession(QObject):
             actual = wd_crypto.fingerprint(self.sock.getpeercert(binary_form=True) or b"")
             if actual != expected:
                 raise ValueError("TLS 服务端证书校验失败")
-            media_port = self._reserve_media_socket()
+            media_port = self._reserve_media_socket(self.sock.family)
             self._send("HELLO", id=self.config.device_id, name=self.config.device_name,
                        fp=self.config.fingerprint, quality=self.quality,
                        media_port=media_port)
@@ -1501,7 +1508,7 @@ class ClientSession(QObject):
             self.state.emit("已连接")
             self.sender = MessageSender(self.sock, on_error=self._on_send_error)
             self.sender.start()
-            self._start_media(ip, meta, w, h)
+            self._start_media(peer, meta, w, h)
             threading.Thread(target=self._recv_loop, daemon=True, name="wd-frame-recv").start()
             self._send("QUALITY", preset=self.quality, priority=True)
             while self.alive:

@@ -80,3 +80,21 @@ class DiscoveryTests(unittest.TestCase):
         worker.devices["peer"]["seen"] -= 16
         worker._update_device(PEER, "192.168.39.7", [wifi])
         self.assertEqual(worker.devices["peer"]["ip"], "192.168.39.7")
+
+    def test_ipv6_discovery_prefers_scoped_wifi_when_ipv4_conflicts(self):
+        worker = DiscoveryWorker(StubConfig())
+        wifi = LanInterface(ipaddress.IPv4Interface("192.168.0.17/24"), 14, True, "Duplicate")
+        worker._update_device(PEER, "192.168.0.7", [wifi])
+        worker._update_device(PEER, "fe80::7", [wifi], scope=14)
+        worker._update_device(PEER, "192.168.0.7", [wifi])
+        self.assertEqual(worker.devices["peer"]["ip"], "fe80::7%14")
+        self.assertFalse(worker.devices["peer"]["p2p"])
+
+    def test_ipv6_reply_retains_incoming_interface_scope(self):
+        worker = DiscoveryWorker(StubConfig())
+        sock = Mock()
+        sender = ("fe80::7", 47381, 0, 14)
+        worker._receive(sock, discovery_datagram({**PEER, "kind": "probe"}), sender, [])
+        data, target = sock.sendto.call_args.args
+        self.assertEqual(target, sender)
+        self.assertEqual(parse_datagram(data)["kind"], "reply")
