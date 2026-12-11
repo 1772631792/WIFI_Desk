@@ -24,16 +24,13 @@ PRESETS = {
     "auto": {"tile": 96, "fps": 60, "quality": 96, "dynamic_ratio": 0.55,
              "full_chroma": True, "zlib_level": 1, "bitrate": 60_000_000, "crf": 16,
              "hybrid": False, "chroma": "444", "codec": "libx264rgb"},
-    "office": {"tile": 64, "fps": 30, "quality": 96, "dynamic_ratio": 0.80,
-               "full_chroma": True, "zlib_level": 3, "bitrate": 20_000_000, "crf": 19,
-               "hybrid": True, "chroma": "420"},
-    "sharp": {"tile": 48, "fps": 30, "quality": 98, "dynamic_ratio": 0.92,
-              "full_chroma": True, "zlib_level": 2, "bitrate": 60_000_000, "crf": 16,
-              "hybrid": False, "chroma": "444", "codec": "libx264rgb"},
+    "office": {"tile": 64, "fps": 30, "quality": 96, "dynamic_ratio": 0.85,
+               "full_chroma": True, "zlib_level": 1, "bitrate": 36_000_000, "crf": 16,
+               "hybrid": True, "chroma": "444", "codec": "libx264rgb"},
     # 清晰优先：静止和滚动都走软件 4:4:4。
     # 4:4:4 保留 ClearType 的彩色边缘，代价是比 4:2:0 多 20%~40% 码率。
-    "clarity": {"tile": 64, "fps": 30, "quality": 96, "dynamic_ratio": 0.55,
-                "full_chroma": True, "zlib_level": 2, "bitrate": 40_000_000, "crf": 17,
+    "clarity": {"tile": 64, "fps": 30, "quality": 98, "dynamic_ratio": 0.55,
+                "full_chroma": True, "zlib_level": 1, "bitrate": 70_000_000, "crf": 14,
                 "hybrid": False, "chroma": "444", "codec": "libx264rgb"},
     # 1080P 超清（内部 key 保留 qhd60 兼容旧配置）：最高 1080p、目标 60 FPS。
     # RGB 4:4:4 保留代码、终端和 ClearType 文字的彩色边缘。
@@ -41,18 +38,20 @@ PRESETS = {
               "full_chroma": True, "zlib_level": 1, "bitrate": 80_000_000, "crf": 14,
               "hybrid": False, "chroma": "444", "codec": "libx264rgb",
               "max_width": 1920, "max_height": 1080},
-    # 无损档：改走图块通道，RGB 原样压缩。H.264 的 4:2:0 会把 ClearType 的
-    # 子像素彩边抹成一片灰，字看着就"糊"；办公场景宁可多占点带宽也要字是实的。
-    "pixel": {"tile": 64, "fps": 24, "quality": 98, "dynamic_ratio": 0.95,
-              "full_chroma": True, "zlib_level": 1, "bitrate": 24_000_000, "crf": 18,
-              "hybrid": True, "chroma": "420"},
     "latency": {"tile": 160, "fps": 60, "quality": 82, "dynamic_ratio": 0.35,
-                "full_chroma": False, "zlib_level": 1, "bitrate": 40_000_000, "crf": 22,
-                "hybrid": False, "chroma": "420"},
+                "full_chroma": False, "zlib_level": 1, "bitrate": 36_000_000, "crf": 21,
+                "hybrid": False, "chroma": "420", "prefer_hardware": True, "fast": True},
     "power": {"tile": 192, "fps": 15, "quality": 75, "dynamic_ratio": 0.55,
               "full_chroma": False, "zlib_level": 1, "bitrate": 6_000_000, "crf": 26,
-              "hybrid": False, "chroma": "420"},
+              "hybrid": False, "chroma": "420", "codec": "libx264", "fast": True,
+              "max_width": 1280, "max_height": 720},
 }
+
+_LEGACY_PRESETS = {"sharp": "clarity", "pixel": "office"}
+
+
+def normalize_preset(preset):
+    return _LEGACY_PRESETS.get(preset, preset)
 
 
 class AdaptiveQuality:
@@ -62,6 +61,7 @@ class AdaptiveQuality:
     """
 
     def __init__(self, preset: str = "auto"):
+        preset = normalize_preset(preset)
         self.preset = preset if preset in PRESETS else "auto"
         self.base = dict(PRESETS[self.preset])
         self.params = dict(self.base)
@@ -71,21 +71,12 @@ class AdaptiveQuality:
         self._set_floors()
 
     def _set_floors(self):
-        if self.preset in ("office", "sharp", "clarity", "pixel", "qhd60"):
-            self.floor_quality = 85
-        elif self.preset in ("latency", "power"):
-            self.floor_quality = 55
-        else:
-            self.floor_quality = 75
-        # 远程桌面宁可掉画质也别掉帧：帧率下限保持在流畅区间。
-        if self.preset == "power":
-            self.floor_fps = 15
-        elif self.preset in ("auto", "qhd60"):
-            self.floor_fps = 30
-        else:
-            self.floor_fps = 24
+        self.keep_detail = self.base["chroma"] == "444"
+        self.floor_quality = 90 if self.keep_detail else 55
+        self.floor_fps = max(15, self.base["fps"] // 2)
 
     def set_preset(self, preset: str):
+        preset = normalize_preset(preset)
         self.preset = preset if preset in PRESETS else "auto"
         self.base = dict(PRESETS[self.preset])
         self.params = dict(self.base)
@@ -123,8 +114,7 @@ class AdaptiveQuality:
 
     def _apply(self):
         base = self.base
-        keep_detail = self.preset in ("auto", "sharp", "clarity", "qhd60")
-        fps = int(round(base["fps"] * (self.level if keep_detail else 0.7 + 0.3 * self.level)))
+        fps = int(round(base["fps"] * (self.level if self.keep_detail else 0.7 + 0.3 * self.level)))
         fps = max(self.floor_fps, min(base["fps"], fps))
         quality = int(round(base["quality"] - (1.0 - self.level) * 22))
         quality = max(self.floor_quality, min(base["quality"], quality))
@@ -136,13 +126,13 @@ class AdaptiveQuality:
         self.params["bitrate"] = max(1_500_000, int(base["bitrate"] * (0.55 + 0.45 * self.level)))
         # 链路变差时放宽 CRF（牺牲细节换码率），而不是一刀切降分辨率。
         # 幅度要克制：CRF 一涨，静态文字就整片发糊，而远程桌面绝大部分时间看的正是静态字。
-        if not keep_detail:
+        if not self.keep_detail:
             self.params["crf"] = int(round(min(30, base.get("crf", 20) + (1.0 - self.level) * 4)))
 
 
 class ScreenCapture:
     def __init__(self, preset: str = "auto"):
-        self.params = dict(PRESETS.get(preset, PRESETS["auto"]))
+        self.params = dict(PRESETS.get(normalize_preset(preset), PRESETS["auto"]))
         self.prev = None
         self.black = False
         self.backend = "PIL"
@@ -159,7 +149,7 @@ class ScreenCapture:
         self.draw_cursor = True
 
     def set_preset(self, preset: str):
-        self.params = dict(PRESETS.get(preset, PRESETS["auto"]))
+        self.params = dict(PRESETS.get(normalize_preset(preset), PRESETS["auto"]))
         self.prev = None
         self.black = False
 
@@ -320,6 +310,12 @@ class ScreenCapture:
             meta.append([x, y, tw, th, len(comp), len(raw)])
             parts.append(comp)
         return meta, b"".join(parts)
+
+    @staticmethod
+    def resize(cur: np.ndarray, size) -> np.ndarray:
+        if (cur.shape[1], cur.shape[0]) == size:
+            return cur
+        return cv2.resize(cur, size, interpolation=cv2.INTER_AREA)
 
     @staticmethod
     def encode_jpeg(cur: np.ndarray, quality: int, full_chroma: bool = False) -> bytes:

@@ -12,21 +12,20 @@ from PySide6.QtWidgets import (
 )
 
 from . import wd_theme
+from .wd_capture import normalize_preset
 from .wd_discovery import DiscoveryWorker, is_lan_ip
 from .wd_input import qt_key_to_vk
 from .wd_session import ClientSession, ServerSession
 
-QUALITY_PRESETS = ["auto", "office", "sharp", "clarity", "qhd60", "pixel", "latency", "power"]
-QUALITY_LABELS = ["自动", "清晰办公", "超清", "清晰优先", "1080P 超清", "无损文字", "流畅 60（低画质）", "节能"]
+QUALITY_PRESETS = ["auto", "office", "clarity", "qhd60", "latency", "power"]
+QUALITY_LABELS = ["自动", "清晰办公", "清晰优先", "1080P 超清", "流畅优先", "节能"]
 QUALITY_TIPS = [
     "原分辨率 4:4:4，目标 60 FPS；负载较高时优先保清晰度",
-    "文字/网页/代码，码率中等",
-    "高码率、低 CRF，适合图片和设计稿",
-    "运动也使用软件 4:4:4，文字最清晰；CPU 占用更高",
+    "目标 30 FPS，静止文字用无损图块，大范围滚动用 4:4:4",
+    "原分辨率 4:4:4，目标 30 FPS，低压缩，适合设计和小字",
     "最高 1920×1080，目标 60 FPS，4:4:4 保留小字和彩色边缘",
-    "RGB 图块通道，静止逐像素无损",
-    "60 FPS 优先，运动画质较低",
-    "低码率、低帧率，适合弱网/老机器",
+    "目标 60 FPS，优先硬件编码，适合频繁滚动和快速操作",
+    "最高 1280×720，15 FPS，低带宽和 CPU 开销",
 ]
 ZOOM_INDEX = {"fit": 0, "width": 1, "one": 2}
 TOOLBAR_HEIGHT = 52
@@ -131,7 +130,13 @@ class DeviceRow(QWidget):
         layout.addWidget(state)
 
         p2p = bool(self.device.get("p2p"))
-        scope = QLabel("P2P" if p2p else "局域网")
+        if p2p:
+            path_label = "P2P"
+        elif self.device.get("wifi"):
+            path_label = "Wi-Fi · IPv6" if ":" in address else "Wi-Fi"
+        else:
+            path_label = "局域网"
+        scope = QLabel(path_label)
         scope.setObjectName("pill" if p2p else "pillNeutral")
         scope.setAlignment(Qt.AlignCenter)
         layout.addWidget(scope)
@@ -330,7 +335,7 @@ class SettingsDialog(QDialog):
         auth_index = {"confirm": 0, "trusted": 1, "auto": 2}.get(c.get("auth_mode"), 0)
         self.auth_combo.setCurrentIndex(auth_index)
         quality_map = {name: index for index, name in enumerate(QUALITY_PRESETS)}
-        self.quality_combo.setCurrentIndex(quality_map.get(c.get("quality", "auto"), 0))
+        self.quality_combo.setCurrentIndex(quality_map.get(normalize_preset(c.get("quality", "auto")), 0))
         self.theme_combo.setCurrentIndex(1 if c.get("theme") == "light" else 0)
         self.discovery_port.setValue(int(c.get("discovery_port", 47381)))
         self.service_port.setValue(int(c.get("service_port", 47382)))
@@ -1300,8 +1305,11 @@ class MainWindow(QWidget):
     def append_log(self, text):
         self.diag_text.append(str(text))
 
-    def _show_network(self, text):
+    def _show_network(self, text, details):
         self.net_label.setText("●  " + text)
+        self.net_label.setToolTip(details)
+        if details != text:
+            self.append_log(details)
 
     def on_device_found(self, device):
         device = dict(device)
@@ -1323,7 +1331,11 @@ class MainWindow(QWidget):
                 widget.setParent(None)
                 widget.deleteLater()
         known = self.config.get("known_devices", {})
-        devices = sorted(self.devices.values(),
+        nearby_fps = {device["fp"] for device in self.devices.values()
+                      if not device.get("manual") and device.get("fp")}
+        visible = (device for device in self.devices.values()
+                   if not device.get("manual") or device.get("fp") not in nearby_fps)
+        devices = sorted(visible,
                          key=lambda d: (d["id"] not in known, d.get("name", "").lower()))
         can_control = self.config.may_control()
         for device in devices:
@@ -1488,6 +1500,7 @@ class MainWindow(QWidget):
         else:
             self.server.stop()
             self.state_label.setText("未允许远控 · 仅可连接其他设备")
+        self.discovery.probe_now()
         self.refresh_devices()
 
     def open_settings(self):

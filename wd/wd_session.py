@@ -208,7 +208,7 @@ class ClientHandler:
         self.send_lock = threading.Lock()
         self.sender = None
         self.heartbeat_thread = None
-        quality = server.config.get("quality", "auto")
+        quality = _capture().normalize_preset(server.config.get("quality", "auto"))
         if quality not in _capture().PRESETS:
             quality = "auto"
         self.quality = quality
@@ -238,6 +238,7 @@ class ClientHandler:
         self.media_acked_once = False
         self.media_frame_id = 0
         self.encoder = None
+        self._encoder_preset = None
         self.codec_name = ""
         self.force_codec = ""
         self.family = "h264"
@@ -303,8 +304,11 @@ class ClientHandler:
                 self._send("PING", t=time.monotonic(), priority=True)
 
     def _apply_preset(self, preset: str) -> bool:
+        preset = _capture().normalize_preset(preset)
         if preset not in _capture().PRESETS:
             return False
+        if preset != self.quality:
+            self.force_codec = ""
         self.quality = preset
         self.capture.set_preset(preset)
         self.qos.set_preset(preset)
@@ -405,26 +409,33 @@ class ClientHandler:
             crf = int(self.qos.params.get("crf", 20))
             chroma = str(self.qos.params.get("chroma", "420"))
             codec_hint = str(self.qos.params.get("codec", "") or "")
+            prefer_hardware = bool(self.qos.params.get("prefer_hardware"))
+            fast = bool(self.qos.params.get("fast"))
             ew, eh = self._encode_size(size[1], size[0])
             family = str(self.server.config.get("codec", "auto") or "auto").lower()
             # 选型要逐个实测编码器，QSV 光建会话就要 0.8~0.9 秒，全跑一遍 2 秒多。
             # 记住上次选中的编码器，重连直接用它，避免每次连上都先卡两秒。
-            cached = codec_hint or str(self.server.config.get("encoder", "") or "")
+            cache_key = "encoder_latency" if prefer_hardware else "encoder"
+            cached = codec_hint or str(self.server.config.get(cache_key, "") or "")
             encoder = None
             if cached and (codec_hint or family == "auto" or wd_codec.family_of(cached) == family):
                 try:
                     encoder = wd_codec.H264Encoder(ew, eh, fps, bitrate, crf=crf,
                                                    codec=cached, family=family,
-                                                   chroma=chroma)
+                                                   chroma=chroma, fast=fast)
                 except Exception:
                     encoder = None
-                    self.server.config.set("encoder", "")
+                    if not codec_hint:
+                        self.server.config.set(cache_key, "")
             if encoder is None:
                 encoder = wd_codec.H264Encoder(ew, eh, fps, bitrate, crf=crf,
                                                family=family, sample=sample,
-                                               chroma=chroma)
-                self.server.config.set("encoder", encoder.name)
+                                               chroma=chroma, fast=fast,
+                                               prefer_hardware=prefer_hardware)
+                if not codec_hint:
+                    self.server.config.set(cache_key, encoder.name)
             self.encoder = encoder
+            self._encoder_preset = self.quality
             self.family = encoder.family
             chroma_label = "·4:4:4" if encoder.chroma == "444" else ""
             self.codec_name = (f"{encoder.name}{'(硬件)' if encoder.hardware else '(软件)'}"
@@ -466,31 +477,48 @@ class ClientHandler:
 
     def _send_video(self, screen, cur) -> bool:
         with self.capture_lock:
+            preset = self.quality
             fps = max(1, int(self.qos.base["fps"]))
             bitrate = int(self.qos.params["bitrate"])
             crf = int(self.qos.params.get("crf", 20))
             chroma = str(self.qos.params.get("chroma", "420"))
             codec_hint = str(self.qos.params.get("codec", "") or "")
+            prefer_hardware = bool(self.qos.params.get("prefer_hardware"))
+            fast = self.encode_fast or bool(self.qos.params.get("fast"))
             ew, eh = self._encode_size(cur.shape[1], cur.shape[0])
         codec_hint = codec_hint or self.force_codec
         try:
             stale = (self.encoder is None
+                     or self._encoder_preset != preset
                      or self.encoder.width != ew
                      or self.encoder.height != eh
                      or self.encoder.fps != fps
                      or self.encoder.chroma != chroma
-                     or (not self.encoder.hardware and self.encoder.fast != self.encode_fast))
+                     or (not self.encoder.hardware and self.encoder.fast != fast))
             if stale:
                 old, self.encoder = self.encoder, None
                 previous = self.family
                 if old:
                     old.close()
                 from . import wd_codec
-                # 重建时沿用已选定的编码器，不再重新跑基准（那会卡住画面几百毫秒）。
-                encoder = wd_codec.H264Encoder(
-                    ew, eh, fps, bitrate, codec=codec_hint or (old.name if old else ""),
-                    crf=crf, family=self.family, fast=self.encode_fast, chroma=chroma)
+                cached = old.name if old else ""
+                if prefer_hardware and self._encoder_preset != preset:
+                    cached = str(self.server.config.get("encoder_latency", "") or "")
+                family = str(self.server.config.get("codec", "auto") or "auto").lower()
+                options = dict(crf=crf, family=family, fast=fast, chroma=chroma,
+                               sample=cur, prefer_hardware=prefer_hardware)
+                try:
+                    encoder = wd_codec.H264Encoder(ew, eh, fps, bitrate,
+                                                   codec=codec_hint or cached, **options)
+                except Exception:
+                    if not prefer_hardware or codec_hint or not cached:
+                        raise
+                    encoder = wd_codec.H264Encoder(ew, eh, fps, bitrate, codec="libx264", **options)
+                    cached = ""
+                if prefer_hardware and not codec_hint and not cached:
+                    self.server.config.set("encoder_latency", encoder.name)
                 self.encoder = encoder
+                self._encoder_preset = preset
                 self.family = encoder.family
                 if encoder.family != previous:
                     # 中途换了编码格式，主控端要重建对应解码器。
@@ -557,6 +585,8 @@ class ClientHandler:
         want_video = False
         with self.capture_lock:
             params = screen.params
+            if not self.media_ok and params.get("max_width"):
+                cur = screen.resize(cur, self._encode_size(cur.shape[1], cur.shape[0]))
             full_frame = screen.prev is None or screen.prev.shape != cur.shape
             if self.tile_mode and self.media_ok and self.hybrid_video and not full_frame:
                 return True, jpeg_active, True
@@ -653,7 +683,7 @@ class ClientHandler:
             else:
                 self._slow_streak = self._fast_streak = 0
             if self._slow_streak >= 2:
-                if self.family == "hevc" and not self.force_codec:
+                if self.family == "hevc" and not self.encoder.hardware and not self.force_codec:
                     # 先用 H.264 降低编码负载，保持分辨率。
                     self.force_codec = "libx264"
                     old, self.encoder = self.encoder, None
@@ -671,7 +701,7 @@ class ClientHandler:
                     self._slow_streak = 0
                     self.server.log.emit(
                         f"编码跟不上，帧率上限 {current} → {self.fps_cap} FPS（保持分辨率）")
-                elif not self.encode_fast and not self.encoder.hardware:
+                elif not self.encoder.fast and not self.encoder.hardware:
                     # 换更快的编码预设，画质略降但分辨率不变，比放大 540p 清楚得多。
                     self.encode_fast = True
                     old, self.encoder = self.encoder, None
@@ -1154,6 +1184,7 @@ class ClientSession(QObject):
         super().__init__(parent)
         self.config = config
         self.device = dict(device)
+        quality = _capture().normalize_preset(quality)
         self.quality = quality if quality in _capture().PRESETS else "auto"
         self.resume_token = str(resume_token or "")
         self.sock = None
@@ -1325,6 +1356,7 @@ class ClientSession(QObject):
         return False
 
     def set_quality(self, preset: str):
+        preset = _capture().normalize_preset(preset)
         if preset in _capture().PRESETS:
             self.quality = preset
             self._send("QUALITY", preset=preset, priority=True)
@@ -1444,6 +1476,16 @@ class ClientSession(QObject):
         # 媒体模式下控制消息很少，统计若只挂在 TCP 接收循环上，间隔会被拉长、帧率显示失真。
         self._publish_stats()
 
+    def _connect_peer(self, ip, port):
+        routes = self.device.get("routes") or ((ip, port),)
+        for index, endpoint in enumerate(routes):
+            last = index == len(routes) - 1
+            try:
+                return socket.create_connection(endpoint, timeout=5 if last else 1)
+            except OSError:
+                if last or not self.alive:
+                    raise
+
     def _run(self):
         try:
             self.state.emit("正在建立加密连接…")
@@ -1451,11 +1493,12 @@ class ClientSession(QObject):
             port = int(self.device.get("port", 0))
             if not ip or not port:
                 raise ValueError("设备地址无效")
-            self.sock = socket.create_connection((ip, port), timeout=5)
+            self.sock = self._connect_peer(ip, port)
             # 手动 P2P 可能填的是域名；媒体通道要用实际解析出的 IP，避免
             # 每个 UDP 包重复解析或走到不同的 CDN/入口。
             peer = self.sock.getpeername()
             ip = f"{peer[0]}%{peer[3]}" if len(peer) == 4 and peer[3] else peer[0]
+            port = peer[1]
             if not self.alive:
                 return
             self.sock.settimeout(5.0)

@@ -175,7 +175,7 @@ def _benchmark(name: str, options: dict, width: int, height: int,
 
 def select_encoder(width: int, height: int, fps: int, bitrate: int,
                    crf: int = 0, family: str = "auto", sample=None,
-                   chroma: str = "420"):
+                   chroma: str = "420", prefer_hardware: bool = False):
     """实测选编码器：能跟上帧率的前提下优先 H.265（同画质更省带宽）。
 
     sample 传入真实抓屏帧时按内容实测；否则用空白图，容易低估复杂画面的耗时。
@@ -200,7 +200,10 @@ def select_encoder(width: int, height: int, fps: int, bitrate: int,
         raise RuntimeError("没有可用的视频编码器")
     budget = (1000.0 / max(1, int(fps))) * 0.55      # 给采集/发送留出余量
     eligible = [item for item in results if item[0] * 1000.0 <= budget]
-    if eligible:
+    if prefer_hardware:
+        hardware = [item for item in eligible if item[3]]
+        choice = min(hardware or results, key=lambda item: item[0])
+    elif eligible:
         # 排序依据（实测）：H.265 比 H.264 省 30%~50% 码率；
         # 同族里软件编码器用 CRF，码率控制比硬件 ABR 准，也更省带宽。
         pool = sorted(eligible, key=lambda item: (
@@ -210,7 +213,7 @@ def select_encoder(width: int, height: int, fps: int, bitrate: int,
         ))
         choice = pool[0]
     else:
-        # 都跟不上帧率时只能选最快的，让自适应降分辨率去补。
+        # 都超出预算时选择最快的，运行时根据负载降低帧率。
         choice = min(results, key=lambda item: item[0])
     selected = (choice[1], choice[3], dict(choice[4]), choice[2])
     return selected
@@ -219,7 +222,7 @@ def select_encoder(width: int, height: int, fps: int, bitrate: int,
 class H264Encoder:
     def __init__(self, width: int, height: int, fps: int = 30, bitrate: int = 8_000_000,
                  codec: str = "", crf: int = 0, family: str = "auto", sample=None,
-                 fast: bool = False, chroma: str = "420"):
+                 fast: bool = False, chroma: str = "420", prefer_hardware: bool = False):
         self.width = int(width)
         self.height = int(height)
         self.fps = max(1, int(fps))
@@ -241,7 +244,7 @@ class H264Encoder:
         else:
             self.name, self.hardware, self.options, self.family = select_encoder(
                 self.width, self.height, self.fps, self.bitrate, self.crf, family,
-                sample, self.chroma)
+                sample, self.chroma, prefer_hardware)
         # 编码跟不上时先换 ultrafast（保住分辨率），比直接降分辨率观感好得多。
         self.fast = bool(fast and self.name in _444_CODECS)
         if self.fast:

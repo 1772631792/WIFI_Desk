@@ -3,8 +3,9 @@ import socket
 import unittest
 from unittest.mock import Mock, patch
 
-from wd.wd_discovery import DiscoveryWorker, LanInterface
+from wd.wd_discovery import DiscoveryWorker, LanInterface, network_status
 from wd.wd_protocol import discovery_datagram, parse_datagram
+from wd.wd_session import ClientSession
 
 
 PEER = {"m": "WFD-DISC", "v": 1, "id": "peer", "fp": "a" * 64, "port": 47382}
@@ -74,11 +75,13 @@ class DiscoveryTests(unittest.TestCase):
     def test_wired_reply_does_not_replace_a_fresh_wifi_reply(self):
         worker = DiscoveryWorker(StubConfig())
         wifi = LanInterface(ipaddress.IPv4Interface("192.168.0.17/24"), 14, True)
-        worker._update_device(PEER, "192.168.0.7", [wifi])
-        worker._update_device(PEER, "192.168.39.7", [wifi])
-        self.assertEqual(worker.devices["peer"]["ip"], "192.168.0.7")
-        worker.devices["peer"]["seen"] -= 16
-        worker._update_device(PEER, "192.168.39.7", [wifi])
+        with patch("wd.wd_discovery.time.monotonic", return_value=20):
+            worker._update_device(PEER, "192.168.0.7", [wifi])
+            worker._update_device(PEER, "192.168.39.7", [wifi])
+            self.assertEqual(worker.devices["peer"]["routes"],
+                             (("192.168.0.7", 47382), ("192.168.39.7", 47382)))
+        with patch("wd.wd_discovery.time.monotonic", return_value=36):
+            worker._update_device(PEER, "192.168.39.7", [wifi])
         self.assertEqual(worker.devices["peer"]["ip"], "192.168.39.7")
 
     def test_ipv6_discovery_prefers_scoped_wifi_when_ipv4_conflicts(self):
@@ -89,6 +92,22 @@ class DiscoveryTests(unittest.TestCase):
         worker._update_device(PEER, "192.168.0.7", [wifi])
         self.assertEqual(worker.devices["peer"]["ip"], "fe80::7%14")
         self.assertFalse(worker.devices["peer"]["p2p"])
+
+    def test_ipv6_ready_status_keeps_ipv4_conflict_in_details(self):
+        conflict = LanInterface(ipaddress.IPv4Interface("192.168.0.17/24"), 14, True, "Duplicate")
+        ipv6 = LanInterface(ipaddress.IPv6Interface("fe80::17/64"), 14, True)
+        summary, details = network_status([conflict, ipv6], {14})
+        self.assertEqual(summary, "Wi-Fi 可用（IPv6）")
+        self.assertIn("192.168.0.17", details)
+
+    def test_connect_tries_alternate_address_after_wifi_timeout(self):
+        routes = (("fe80::7%14", 47382), ("192.168.39.7", 47382))
+        client = ClientSession(None, {"routes": routes})
+        expected = object()
+        with patch("wd.wd_session.socket.create_connection",
+                   side_effect=[TimeoutError, expected]) as connect:
+            self.assertIs(client._connect_peer(*routes[0]), expected)
+        self.assertEqual([item.args[0] for item in connect.call_args_list], list(routes))
 
     def test_ipv6_reply_retains_incoming_interface_scope(self):
         worker = DiscoveryWorker(StubConfig())

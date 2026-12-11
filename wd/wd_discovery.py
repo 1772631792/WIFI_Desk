@@ -2,6 +2,7 @@
 import ipaddress
 import json
 import os
+import queue
 import random
 import select
 import socket
@@ -17,6 +18,7 @@ from PySide6.QtCore import QObject, Signal
 from .wd_protocol import discovery_datagram, parse_datagram
 
 _INTERFACE_POLL = 10.0
+_DEVICE_TTL = 15.0
 _DISCOVERY_V6 = "ff12::5746:4431"  # 应用专用的链路本地组播组
 
 
@@ -51,7 +53,7 @@ def run_quiet(args, timeout: float = 2.0) -> bytes:
 
 @dataclass(frozen=True)
 class LanInterface:
-    address: ipaddress.IPv4Interface
+    address: ipaddress.IPv4Interface | ipaddress.IPv6Interface
     index: int = 0
     wifi: bool = False
     state: str = "Preferred"
@@ -65,8 +67,12 @@ class LanInterface:
     def can_probe(self):
         ip = self.address.ip
         # 冲突地址仍能用来计算广播地址，套接字本身由系统选源地址。
-        return (self.state in ("Preferred", "Duplicate") and not ip.is_link_local
+        return (ip.version == 4 and self.state in ("Preferred", "Duplicate") and not ip.is_link_local
                 and not ip.is_loopback and not ip.is_unspecified)
+
+    @property
+    def ipv6_ready(self):
+        return self.address.version == 6 and self.address.ip.is_link_local and self.state == "Preferred"
 
     @property
     def broadcast(self):
@@ -87,8 +93,9 @@ def read_interfaces():
                 $adapters[[int]$_.ifIndex] = @{wifi=($type -eq 71); physical=[bool]$_.HardwareInterface}
             }
         }
-        $addresses = @(Get-NetIPAddress -AddressFamily IPv4 | Where-Object {
-            $adapters.ContainsKey([int]$_.InterfaceIndex) -and -not $_.SkipAsSource
+        $addresses = @(Get-NetIPAddress | Where-Object {
+            $adapters.ContainsKey([int]$_.InterfaceIndex) -and -not $_.SkipAsSource -and
+            ($_.AddressFamily -eq 'IPv4' -or $_.IPAddress -like 'fe80:*')
         } | ForEach-Object {
             @{ip=$_.IPAddress; prefix=[int]$_.PrefixLength; index=[int]$_.InterfaceIndex;
               wifi=$adapters[[int]$_.InterfaceIndex].wifi;
@@ -101,9 +108,9 @@ def read_interfaces():
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command], timeout=5
             ))
             return sorted(
-                (LanInterface(ipaddress.IPv4Interface((row["ip"], row["prefix"])),
+                (LanInterface(ipaddress.ip_interface(f"{row['ip'].split('%', 1)[0]}/{row['prefix']}"),
                               row["index"], row["wifi"], row["state"], row["physical"]) for row in items),
-                key=lambda link: (not link.wifi, link.index, link.address.ip),
+                key=lambda link: (not link.wifi, link.index, link.address.version, link.address.ip),
             )
         except (OSError, ValueError, subprocess.SubprocessError):
             return None
@@ -115,26 +122,32 @@ def read_interfaces():
             for ip in sorted({info[4][0] for info in found})]
 
 
-def network_status(links):
+def network_status(links, joined=()):
     parts = []
+    details = []
     for wifi, name in ((True, "Wi-Fi"), (False, "网线")):
         matching = [link for link in links if link.physical and link.wifi == wifi]
         conflict = next((link for link in matching if link.state == "Duplicate"), None)
         active = next((link for link in matching
                        if link.can_probe and link.state != "Duplicate"), None)
         if conflict:
-            parts.append(f"{name} {conflict.ip} 地址冲突")
-        elif active:
+            details.append(f"{name} IPv4 {conflict.ip} 地址冲突")
+        if active:
             parts.append(f"{name} {active.ip}")
+        elif any(link.ipv6_ready and link.index in joined for link in matching):
+            parts.append(f"{name} 可用（IPv6）")
+        elif conflict:
+            parts.append(f"{name} IPv4 地址冲突")
         elif matching and wifi:
-            parts.append("Wi-Fi 无可用 IPv4")
-    return " · ".join(parts) or "局域网无可用 IPv4"
+            parts.append("Wi-Fi 暂无可用地址")
+    summary = " · ".join(parts) or "局域网暂无可用地址"
+    return summary, "\n".join(details) or summary
 
 
 class DiscoveryWorker(QObject):
     device_found = Signal(dict)
     device_lost = Signal(str)
-    network_changed = Signal(str)
+    network_changed = Signal(str, str)
     log = Signal(str)
 
     def __init__(self, config, parent=None):
@@ -143,6 +156,7 @@ class DiscoveryWorker(QObject):
         self.running = True
         self.force_probe = True
         self.devices = {}
+        self._routes = {}
         self.thread = None
 
     def probe_now(self):
@@ -163,15 +177,15 @@ class DiscoveryWorker(QObject):
             "fp": self.config.fingerprint, "caps": {"tile": True, "jpeg": True, "input": True},
         }
 
-    def _probe(self, sock, port, links):
-        packet = discovery_datagram({**self._pid(), "kind": "probe"})
+    def _probe(self, sock, port, links, kind="probe"):
+        packet = discovery_datagram({**self._pid(), "kind": kind})
         targets = {"255.255.255.255", *(link.broadcast for link in links if link.can_probe)}
         for target in targets:
             try:
                 sock.sendto(packet, (target, port))
             except OSError:
                 pass
-        for link in links:
+        for link in links if kind == "probe" else ():
             if not link.can_probe or link.state != "Duplicate":
                 continue
             # 兼容会按源网段筛选单播回复的旧版本。
@@ -185,7 +199,7 @@ class DiscoveryWorker(QObject):
 
     @staticmethod
     def _join_ipv6(sock, links, joined):
-        active = {link.index for link in links if link.physical and link.index}
+        active = {link.index for link in links if link.physical and link.ipv6_ready and link.index}
         group = socket.inet_pton(socket.AF_INET6, _DISCOVERY_V6)
         for index in joined - active:
             try:
@@ -227,35 +241,54 @@ class DiscoveryWorker(QObject):
                     self.log.emit(f"IPv6 自动发现未启用：{exc}")
 
             self.log.emit(f"发现服务已启动，UDP {port}")
-            status = ""
+            status = None
             links = []
             joined = set()
+            results = queue.SimpleQueue()
+            polling = False
             next_probe = next_interfaces = 0.0
             while self.running:
                 now = time.monotonic()
-                if now >= next_interfaces or self.force_probe:
-                    current = read_interfaces()
+                refresh = self.force_probe
+                if refresh:
+                    self.force_probe = False
+                if not polling and (now >= next_interfaces or refresh):
+                    polling = True
+                    threading.Thread(target=lambda: results.put(read_interfaces()), daemon=True,
+                                     name="wd-network-interfaces").start()
+                try:
+                    current = results.get_nowait()
+                except queue.Empty:
+                    pass
+                else:
+                    polling = False
+                    next_interfaces = now + _INTERFACE_POLL
                     if current is not None:
+                        if links != current:
+                            next_probe = 0.0
                         links = current
                         if v6 is not None:
                             self._join_ipv6(v6, links, joined)
-                    summary = network_status(links)
+                    summary = network_status(links, joined)
                     if summary != status:
                         status = summary
-                        self.network_changed.emit(status)
-                    next_interfaces = time.monotonic() + _INTERFACE_POLL
-                if now >= next_probe or self.force_probe:
-                    self.force_probe = False
+                        self.network_changed.emit(*summary)
+                if now >= next_probe or refresh:
+                    kinds = []
                     if self.config.may_control():
-                        self._probe(sock, sock.getsockname()[1], links)
+                        kinds.append("probe")
+                    if self.config.may_be_controlled() and self.config.get("allow_connection"):
+                        kinds.append("reply")
+                    for kind in kinds:
+                        self._probe(sock, sock.getsockname()[1], links, kind)
                         if v6 is not None and joined:
-                            packet = discovery_datagram({**self._pid(), "kind": "probe"})
+                            packet = discovery_datagram({**self._pid(), "kind": kind})
                             for index in joined:
                                 try:
                                     v6.sendto(packet, (_DISCOVERY_V6, v6.getsockname()[1], 0, index))
                                 except OSError:
                                     pass
-                    next_probe = time.monotonic() + random.uniform(2.0, 4.0)
+                    next_probe = now + random.uniform(2.0, 3.0)
                 try:
                     ready, _, _ = select.select(listeners, [], [], 0.2)
                 except OSError:
@@ -312,22 +345,37 @@ class DiscoveryWorker(QObject):
             preferred = not networks or any(link.state == "Preferred" and link.wifi == wifi
                                             for link in networks)
             rank = (wifi, preferred, True)
-        now = time.monotonic()
-        previous = self.devices.get(device_id)
-        if previous and previous["rank"] > rank and now - previous["seen"] < 15:
-            return
-        info = {
+        route = {
             "id": device_id, "name": str(obj.get("name", "未知设备")),
             "role": str(obj.get("role", "")), "fp": fp, "ip": ip, "port": port,
-            "p2p": not is_lan_ip(ip), "rank": rank, "seen": now,
+            "p2p": not is_lan_ip(ip), "wifi": wifi, "rank": rank, "seen": time.monotonic(),
         }
+        routes = self._routes.setdefault(device_id, {})
+        routes[(ip, port, fp)] = route
+        self._publish_device(device_id)
+
+    def _publish_device(self, device_id):
+        routes = self._routes[device_id]
+        now = time.monotonic()
+        for key, route in list(routes.items()):
+            if now - route["seen"] > _DEVICE_TTL:
+                del routes[key]
+        if not routes:
+            del self._routes[device_id]
+            self.devices.pop(device_id, None)
+            self.device_lost.emit(device_id)
+            return
+        previous = self.devices.get(device_id)
+        ordered = sorted(routes.values(), key=lambda route: route["rank"], reverse=True)
+        fp = previous["fp"] if previous else ordered[0]["fp"]
+        matching = [route for route in ordered if route["fp"] == fp]
+        if not matching:
+            matching = [route for route in ordered if route["fp"] == ordered[0]["fp"]]
+        info = {**matching[0], "routes": tuple((route["ip"], route["port"]) for route in matching)}
         self.devices[device_id] = info
         if previous is None or any(info[key] != previous[key] for key in info if key != "seen"):
             self.device_found.emit(dict(info))
 
     def _expire(self):
-        now = time.monotonic()
-        for device_id, info in list(self.devices.items()):
-            if now - info["seen"] > 15:
-                self.devices.pop(device_id)
-                self.device_lost.emit(device_id)
+        for device_id in list(self._routes):
+            self._publish_device(device_id)

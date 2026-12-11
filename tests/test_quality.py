@@ -2,11 +2,17 @@ import unittest
 
 import numpy as np
 
-from wd.wd_capture import PRESETS
+from wd.wd_capture import AdaptiveQuality, PRESETS, ScreenCapture
 from wd.wd_codec import H264Decoder, H264Encoder
 
 
 class QualityTests(unittest.TestCase):
+    def test_merged_presets_still_load_old_settings(self):
+        self.assertNotIn("pixel", PRESETS)
+        self.assertNotIn("sharp", PRESETS)
+        self.assertEqual(AdaptiveQuality("sharp").preset, "clarity")
+        self.assertEqual(ScreenCapture("pixel").params, PRESETS["office"])
+
     def test_1080p_preset_preserves_single_pixel_color_edges(self):
         preset = PRESETS["qhd60"]
         self.assertEqual((preset["max_width"], preset["max_height"]), (1920, 1080))
