@@ -3,9 +3,11 @@ import socket
 import unittest
 from unittest.mock import Mock, patch
 
-from wd.wd_discovery import DiscoveryWorker, LanInterface, network_status
+from wd.wd_discovery import DiscoveryWorker, LanInterface
 from wd.wd_protocol import discovery_datagram, parse_datagram
-from wd.wd_session import ClientSession
+
+
+PEER = {"m": "WFD-DISC", "v": 1, "id": "peer", "fp": "a" * 64, "port": 47382}
 
 
 class StubConfig:
@@ -14,102 +16,67 @@ class StubConfig:
     role = "both"
     fingerprint = "b" * 64
 
+    def __init__(self, port=47381):
+        self.port = port
+
     def may_control(self):
-        return True
+        return False
 
     def may_be_controlled(self):
         return True
 
     def get(self, key, default=None):
-        return {"allow_connection": True, "service_port": 47382}.get(key, default)
+        return {"allow_connection": True, "discovery_port": self.port}.get(key, default)
 
 
 class DiscoveryTests(unittest.TestCase):
-    def test_wifi_is_preferred_and_wired_remains_available(self):
-        worker = DiscoveryWorker(None)
-        wifi = LanInterface(ipaddress.IPv4Interface("192.168.10.7/23"), 14, True)
-        wired = LanInterface(ipaddress.IPv4Interface("192.168.39.7/24"), 26)
-        peer = {"id": "peer", "fp": "a" * 64, "port": 47382, "role": "both"}
-        self.assertEqual(wifi.broadcast, "192.168.11.255")
-
-        worker._save_path({**peer, "caps": {"wifi": True}}, "192.168.11.8", wifi)
-        worker._save_path(peer, "192.168.39.8", wired)
-        info = worker.devices["peer"]
-        self.assertEqual(info["ip"], "192.168.11.8")
-        self.assertEqual([route["source_ip"] for route in info["routes"]], [wifi.ip, wired.ip])
-
-        worker._expire({wired.ip})
-        self.assertEqual(worker.devices["peer"]["ip"], "192.168.39.8")
-
-    def test_duplicate_wifi_address_warns_but_still_discovers(self):
-        wifi = LanInterface(ipaddress.IPv4Interface("192.168.0.17/24"), 14, True, "Duplicate")
-        wired = LanInterface(ipaddress.IPv4Interface("192.168.39.46/24"), 26)
-        self.assertTrue(wifi.usable)
-        self.assertIn("Wi-Fi 192.168.0.17 地址冲突", network_status([wifi, wired]))
-
-        outbound = {}
-        with patch("wd.wd_discovery.bind_interface"):
-            DiscoveryWorker._update_sockets(outbound, [wifi, wired])
-        try:
-            self.assertEqual(set(outbound), {wifi, wired})
-        finally:
-            for sock in outbound.values():
-                sock.close()
-
-    def test_conflict_address_bind_failure_falls_back_to_interface_routing(self):
-        wifi = LanInterface(ipaddress.IPv4Interface("192.168.0.17/24"), 14, True, "Duplicate")
-        log = Mock()
-        outbound = {}
-        with patch("wd.wd_discovery.bind_interface", side_effect=OSError(10049, "invalid address")):
-            DiscoveryWorker._update_sockets(outbound, [wifi], log)
-        try:
-            self.assertIn(wifi, outbound)
-            self.assertEqual(outbound[wifi].getsockname()[0], "0.0.0.0")
-            self.assertIn("地址冲突", log.emit.call_args.args[0])
-        finally:
-            for sock in outbound.values():
-                sock.close()
-
-    def test_conflict_probe_requests_broadcast_reply(self):
+    def test_broadcast_targets_include_wifi_wired_and_original_limited_broadcast(self):
         worker = DiscoveryWorker(StubConfig())
-        wifi = LanInterface(ipaddress.IPv4Interface("192.168.0.7/24"), 14, True)
-        sender = Mock()
-        probe = discovery_datagram({
-            "m": "WFD-DISC", "v": 1, "id": "peer", "name": "peer", "role": "both",
-            "port": 47382, "fp": "a" * 64, "kind": "probe",
-            "reply_net": "192.168.0.0/24",
+        wifi = LanInterface(ipaddress.IPv4Interface("192.168.10.7/23"), 14, True, "Duplicate")
+        wired = LanInterface(ipaddress.IPv4Interface("192.168.39.7/24"), 26)
+        sock = Mock()
+        worker._probe(sock, 47381, [wifi, wired])
+        packets = [(parse_datagram(data), addr) for data, addr in
+                   (call.args for call in sock.sendto.call_args_list)]
+        legacy_targets = {addr for data, addr in packets if "reply_net" not in data}
+        self.assertEqual(legacy_targets, {
+            ("192.168.11.255", 47381), ("192.168.39.255", 47381), ("255.255.255.255", 47381),
         })
-        worker._receive(probe, ("169.254.160.123", 55555), None, {wifi: sender})
-        sender.sendto.assert_called_once()
-        payload, target = sender.sendto.call_args.args
-        self.assertEqual(target, ("192.168.0.255", 55555))
-        self.assertEqual(parse_datagram(payload)["kind"], "reply")
+        self.assertIn(("192.168.10.0/23", ("192.168.11.255", 47381)),
+                      [(data.get("reply_net"), addr) for data, addr in packets])
 
-        sender.reset_mock()
-        normal = discovery_datagram({
-            "m": "WFD-DISC", "v": 1, "id": "peer", "name": "peer", "role": "both",
-            "port": 47382, "fp": "a" * 64, "kind": "probe",
-        })
-        worker._receive(normal, ("192.168.0.17", 55556), None, {wifi: sender})
-        sender.sendto.assert_called_once()
-        self.assertEqual(sender.sendto.call_args.args[1], ("192.168.0.17", 55556))
+    def test_legacy_probe_can_receive_reply_without_interface_inventory(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        worker = DiscoveryWorker(StubConfig(port))
+        probe = discovery_datagram({**PEER, "kind": "probe"})
+        with patch("wd.wd_discovery.read_interfaces", return_value=None):
+            worker.start()
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                    client.settimeout(0.2)
+                    for _ in range(10):
+                        client.sendto(probe, ("127.0.0.1", port))
+                        try:
+                            payload, sender = client.recvfrom(2048)
+                        except (TimeoutError, ConnectionResetError):
+                            continue
+                        self.assertEqual(sender[1], port)
+                        self.assertEqual(parse_datagram(payload)["kind"], "reply")
+                        break
+                    else:
+                        self.fail("The discovery port did not answer a legacy probe")
+            finally:
+                worker.stop()
+                worker.thread.join(1)
 
-    def test_failed_wifi_connection_falls_back_with_tcp_and_udp_source_binding(self):
-        with (socket.socket(socket.AF_INET, socket.SOCK_STREAM) as offline,
-              socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener):
-            offline.bind(("127.0.0.1", 0))
-            listener.bind(("127.0.0.1", 0))
-            listener.listen()
-            routes = [
-                {"ip": "127.0.0.1", "port": sock.getsockname()[1],
-                 "source_ip": "127.0.0.1", "local_wifi": wifi}
-                for sock, wifi in ((offline, True), (listener, False))
-            ]
-            client = ClientSession(None, {"routes": routes})
-            connected, index = client._connect_peer()
-            with connected:
-                self.assertEqual(connected.getpeername()[1], routes[1]["port"])
-                client.sock = connected
-                self.assertGreater(client._reserve_media_socket(index), 0)
-                with client.media_sock:
-                    self.assertEqual(client.media_sock.getsockname()[0], connected.getsockname()[0])
+    def test_wired_reply_does_not_replace_a_fresh_wifi_reply(self):
+        worker = DiscoveryWorker(StubConfig())
+        wifi = LanInterface(ipaddress.IPv4Interface("192.168.0.17/24"), 14, True)
+        worker._update_device(PEER, "192.168.0.7", [wifi])
+        worker._update_device(PEER, "192.168.39.7", [wifi])
+        self.assertEqual(worker.devices["peer"]["ip"], "192.168.0.7")
+        worker.devices["peer"]["seen"] -= 16
+        worker._update_device(PEER, "192.168.39.7", [wifi])
+        self.assertEqual(worker.devices["peer"]["ip"], "192.168.39.7")

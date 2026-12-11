@@ -16,7 +16,7 @@
 
 ## 主要特性
 
-- **发现**：Wi-Fi 和网线各自在本机所在网段发送加密 UDP 广播。同一设备只显示一条记录，连接时优先尝试 Wi-Fi，连接失败再试已发现的有线路径。
+- **发现**：UDP 47381 监听所有网卡并向本机所在网段发送加密广播。同一设备有多个地址时优先显示 Wi-Fi 网段上的地址。
 - **P2P/公网端点**：支持添加服务器打洞后得到的 `host:port`，自动区分“局域网 / P2P”；首次连接记录服务端证书指纹（TOFU），后续严格校验。软件不绑定具体打洞服务器协议，信令和端口映射由你的服务器完成。
 - **安全**：TLS 1.2+ 双向自签证书 + 证书指纹 TOFU；私钥用 DPAPI 保护；媒体层 AES-GCM，密钥经 TLS 一次性分发。
 - **视频**：DXGI Desktop Duplication 采集（硬件加速窗口不黑块）→ H.265 / H.264 编码（CRF 恒定质量 + 1 秒 VBV 上限）→ ≤1200 字节 UDP 分片 → AES-GCM → UDP。
@@ -191,12 +191,12 @@ main.py __main__
 ```text
 DiscoveryWorker._run()                        # 线程 wd-discovery
 ├─ read_interfaces() → 读取物理网卡的 IPv4、前缀和地址状态
-├─ UDP 47381 接收广播，每张可用网卡单独绑定源地址发送
+├─ UDP 47381 监听所有本地地址，同一套接字发送探测和回复
 ├─ 每 2~4 秒 → discovery_datagram(_pid())
 │  └─ "WFD2" + 12 字节随机 nonce + AES-GCM(JSON)   # 同网段扫描器只能看到随机字节
 ├─ recvfrom() → parse_datagram()              # 解不开直接丢弃
 ├─ kind=probe → 允许被控时 reply（同样加密）
-└─ kind=reply → 按设备合并可用路径，Wi-Fi 优先
+└─ kind=reply → 按设备显示，优先采用 Wi-Fi 网段的地址
 ```
 
 `device_found` → `MainWindow.refresh_devices()` → `DeviceRow` → `on_connect()`。
@@ -207,7 +207,7 @@ DiscoveryWorker._run()                        # 线程 wd-discovery
 MainWindow.on_connect(device)
 └─ ClientSession(config, device, quality).start()   # 线程 wd-controller
    └─ _run()
-      ├─ _connect_peer() → 绑定本地网卡并按路径顺序连接
+      ├─ socket.create_connection((ip, 47382), 5s)
       ├─ send_msg("HELLO_PLAIN", id/name/fp/cert)
       ├─ recv_msg() → TLS_READY(cert) 或 AUTH_DENIED
       ├─ 校验服务端证书指纹 == device["fp"]
