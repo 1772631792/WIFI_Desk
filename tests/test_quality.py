@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PySide6.QtCore import QSize
@@ -9,6 +10,41 @@ from wd.wd_ui import _display_target
 
 
 class QualityTests(unittest.TestCase):
+    def test_qos_distinguishes_stable_latency_from_persistent_congestion(self):
+        with patch("wd.wd_capture.time.monotonic", return_value=0) as clock:
+            qos = AdaptiveQuality("qhd60")
+
+            def sample(rtt, **kwargs):
+                clock.return_value += 1
+                return qos.observe(rtt, loss=0.0, **kwargs)
+
+            for _ in range(15):
+                self.assertFalse(sample(165))
+            self.assertEqual(qos.params["fps"], 60)
+            self.assertEqual(qos.rtt_baseline, 165)
+            self.assertFalse(sample(245))
+            self.assertFalse(sample(165))
+            self.assertFalse(sample(245))
+            self.assertFalse(sample(245))
+            self.assertTrue(sample(245))
+            self.assertLess(qos.params["fps"], 60)
+            self.assertEqual(qos.params["crf"], 14)
+            self.assertEqual((qos.params["max_width"], qos.params["max_height"]), (1920, 1080))
+            self.assertFalse(sample(165, active=False))
+            self.assertFalse(sample(165))
+            self.assertFalse(sample(165))
+            self.assertTrue(sample(165))
+
+    def test_qos_reacts_to_sustained_video_loss_without_rtt(self):
+        with patch("wd.wd_capture.time.monotonic", return_value=0) as clock:
+            qos = AdaptiveQuality()
+            for index in range(1, 4):
+                clock.return_value = index
+                changed = qos.observe(0, dropped=3, loss=0.1)
+                self.assertEqual(changed, index == 3)
+            self.assertFalse(qos.observe(0, loss=0.0))
+            self.assertLess(qos.params["fps"], 60)
+
     def test_display_fit_uses_physical_pixels_and_preserves_native_1080p(self):
         source = QSize(1920, 1080)
         self.assertEqual(_display_target(source, QSize(1280, 720), 1.5, "fit", True), source)

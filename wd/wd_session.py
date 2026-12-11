@@ -223,6 +223,8 @@ class ClientHandler:
         self._black_notified = False
         self.resume_token = ""
         self.peer_rtt = 0.0
+        self.peer_rtt_at = 0.0
+        self._sampled_rtt_at = 0.0
         self.epoch = 1
         self.seq = 0
         self.frames = 0
@@ -682,7 +684,11 @@ class ClientHandler:
             dropped_delta = lost_delta
             pending = 0
         with self.capture_lock:
-            self.qos.observe(self.peer_rtt, pending=pending, dropped=dropped_delta, loss=loss)
+            rtt_at = self.peer_rtt_at
+            rtt = self.peer_rtt if rtt_at != self._sampled_rtt_at else 0.0
+            self._sampled_rtt_at = rtt_at
+            self.qos.observe(rtt, pending=pending, dropped=dropped_delta, loss=loss,
+                             active=bool(self.frames or pending or dropped_delta))
             target = int(self.qos.params["bitrate"])
         if (self.frames > 1 and self.media_ok and self.encoder is not None and self.enc_ema > 0
                 and (not self.tile_mode or self.hybrid_video)):
@@ -1141,6 +1147,7 @@ class ClientHandler:
             elif typ == "PING":
                 try:
                     self.peer_rtt = float(meta.get("rtt", 0) or 0)
+                    self.peer_rtt_at = time.monotonic()
                 except (TypeError, ValueError):
                     pass
                 self._send("PONG", t=meta.get("t", 0), priority=True)

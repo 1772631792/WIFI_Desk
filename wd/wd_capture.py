@@ -7,6 +7,8 @@
 import threading
 import time
 import zlib
+from collections import deque
+from math import isfinite
 
 import cv2
 import numpy as np
@@ -55,10 +57,7 @@ def normalize_preset(preset):
 
 
 class AdaptiveQuality:
-    """参考 RustDesk video_qos 的迟滞状态机：先降帧率，再降压缩质量。
-
-    只在指标持续偏离时调整，且恢复速度慢于降级速度，避免画质来回跳动。
-    """
+    """结合本次连接的基础 RTT 与连续拥塞信号调整画质。"""
 
     def __init__(self, preset: str = "auto"):
         preset = normalize_preset(preset)
@@ -66,7 +65,10 @@ class AdaptiveQuality:
         self.base = dict(PRESETS[self.preset])
         self.params = dict(self.base)
         self.level = 1.0
-        self.rtt_ema = 0.0
+        self._rtt_samples = deque(maxlen=45)
+        self.rtt_baseline = 0.0
+        self.rtt_excess = None
+        self._bad_samples = self._good_samples = 0
         self.last_change = time.monotonic()
         self._set_floors()
 
@@ -81,27 +83,38 @@ class AdaptiveQuality:
         self.base = dict(PRESETS[self.preset])
         self.params = dict(self.base)
         self.level = 1.0
-        self.rtt_ema = 0.0
+        self._bad_samples = self._good_samples = 0
         self.last_change = time.monotonic()
         self._set_floors()
 
     def observe(self, rtt_ms: float = 0.0, pending: int = 0, dropped: int = 0,
-                loss=None) -> bool:
-        rtt = max(0.0, float(rtt_ms or 0.0))
-        self.rtt_ema = 0.85 * self.rtt_ema + 0.15 * rtt
+                loss=None, active: bool = True) -> bool:
+        rtt = float(rtt_ms or 0.0)
+        self.rtt_excess = None
+        if rtt > 0 and isfinite(rtt):
+            self._rtt_samples.append(rtt)
+            ordered = sorted(self._rtt_samples)
+            self.rtt_baseline = ordered[(len(ordered) - 1) // 5]
+            self.rtt_excess = max(0.0, rtt - self.rtt_baseline)
+        if not active:
+            self._bad_samples = self._good_samples = 0
+            return False
+
+        delayed = self.rtt_excess is not None and self.rtt_excess >= (55 if loss is not None else 45)
+        losing_frames = dropped > 0 if loss is None else dropped >= 2 and loss > 0.05
+        bad = delayed or pending >= 2 or losing_frames
+        if self.rtt_excess is None and not bad:
+            return False
+        good = (self.rtt_excess is not None and self.rtt_excess < 18
+                and pending == 0 and dropped == 0 and (loss is None or loss < 0.01))
+        self._bad_samples = min(3, self._bad_samples + 1) if bad else 0
+        self._good_samples = min(3, self._good_samples + 1) if good else 0
         now = time.monotonic()
         if now - self.last_change < 2.0:
             return False
-        if loss is None:
-            bad = self.rtt_ema > 70 or pending >= 2 or dropped > 0
-            good = self.rtt_ema < 25 and pending == 0 and dropped == 0
-        else:
-            # 媒体通道按丢失率判定；WiFi 上偶发丢一两帧不该把整条通道降级。
-            bad = self.rtt_ema > 120 or pending >= 2 or (dropped >= 2 and loss > 0.05)
-            good = self.rtt_ema < 55 and pending == 0 and loss < 0.01
-        if bad:
+        if self._bad_samples == 3:
             target = max(0.55, self.level - 0.15)
-        elif good:
+        elif self._good_samples == 3:
             target = min(1.0, self.level + 0.05)
         else:
             return False
@@ -109,6 +122,7 @@ class AdaptiveQuality:
             return False
         self.level = target
         self._apply()
+        self._bad_samples = self._good_samples = 0
         self.last_change = now
         return True
 
