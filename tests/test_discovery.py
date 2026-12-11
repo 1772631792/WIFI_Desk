@@ -4,7 +4,24 @@ import unittest
 from unittest.mock import Mock, patch
 
 from wd.wd_discovery import DiscoveryWorker, LanInterface, network_status
+from wd.wd_protocol import discovery_datagram, parse_datagram
 from wd.wd_session import ClientSession
+
+
+class StubConfig:
+    device_id = "self"
+    device_name = "self"
+    role = "both"
+    fingerprint = "b" * 64
+
+    def may_control(self):
+        return True
+
+    def may_be_controlled(self):
+        return True
+
+    def get(self, key, default=None):
+        return {"allow_connection": True, "service_port": 47382}.get(key, default)
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -52,6 +69,30 @@ class DiscoveryTests(unittest.TestCase):
         finally:
             for sock in outbound.values():
                 sock.close()
+
+    def test_conflict_probe_requests_broadcast_reply(self):
+        worker = DiscoveryWorker(StubConfig())
+        wifi = LanInterface(ipaddress.IPv4Interface("192.168.0.7/24"), 14, True)
+        sender = Mock()
+        probe = discovery_datagram({
+            "m": "WFD-DISC", "v": 1, "id": "peer", "name": "peer", "role": "both",
+            "port": 47382, "fp": "a" * 64, "kind": "probe",
+            "reply_net": "192.168.0.0/24",
+        })
+        worker._receive(probe, ("169.254.160.123", 55555), None, {wifi: sender})
+        sender.sendto.assert_called_once()
+        payload, target = sender.sendto.call_args.args
+        self.assertEqual(target, ("192.168.0.255", 55555))
+        self.assertEqual(parse_datagram(payload)["kind"], "reply")
+
+        sender.reset_mock()
+        normal = discovery_datagram({
+            "m": "WFD-DISC", "v": 1, "id": "peer", "name": "peer", "role": "both",
+            "port": 47382, "fp": "a" * 64, "kind": "probe",
+        })
+        worker._receive(normal, ("192.168.0.17", 55556), None, {wifi: sender})
+        sender.sendto.assert_called_once()
+        self.assertEqual(sender.sendto.call_args.args[1], ("192.168.0.17", 55556))
 
     def test_failed_wifi_connection_falls_back_with_tcp_and_udp_source_binding(self):
         with (socket.socket(socket.AF_INET, socket.SOCK_STREAM) as offline,

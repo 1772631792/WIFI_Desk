@@ -113,7 +113,14 @@ def bind_interface(sock, ip, index=0, port=0):
     if os.name == "nt" and index:
         # Winsock IP_UNICAST_IF 接收网络字节序的 IPv4 接口索引。
         sock.setsockopt(socket.IPPROTO_IP, 31, struct.pack("!I", index))
-    sock.bind((ip, port))
+    try:
+        sock.bind((ip, port))
+    except OSError:
+        # 地址冲突时 Windows 拒绝绑定具体 IP（WSAEADDRNOTAVAIL），
+        # 退回任意地址，靠 IP_UNICAST_IF 把流量仍限制在该网卡。
+        if not index:
+            raise
+        sock.bind(("", port))
 
 
 def network_status(links):
@@ -161,8 +168,8 @@ class DiscoveryWorker(QObject):
     def stop(self):
         self.running = False
 
-    def _pid(self, wifi=False):
-        return {
+    def _pid(self, wifi=False, reply_net=""):
+        info = {
             "m": "WFD-DISC", "v": 1,
             "id": self.config.device_id,
             "name": self.config.device_name,
@@ -171,6 +178,10 @@ class DiscoveryWorker(QObject):
             "fp": self.config.fingerprint,
             "caps": {"tile": True, "jpeg": True, "input": True, "wifi": wifi},
         }
+        if reply_net:
+            # 本机地址冲突时源 IP 会是 169.254.x，单播回复到不了本机。
+            info["reply_net"] = reply_net
+        return info
 
     @staticmethod
     def _update_sockets(outbound, links, log=None):
@@ -186,11 +197,13 @@ class DiscoveryWorker(QObject):
                 except OSError:
                     if not link.index:
                         raise
-                    # 地址冲突（WSAEADDRNOTAVAIL）时 Windows 拒绝绑定具体 IP，
-                    # 退回任意地址，靠 IP_UNICAST_IF 把广播限制在该网卡出站。
                     sock.bind(("", 0))
-                    if log is not None:
-                        log.emit(f"{link.ip} 地址冲突，改用网卡 {link.index} 出站发现")
+                try:
+                    conflict_fallback = sock.getsockname()[0] == "0.0.0.0"
+                except OSError:
+                    conflict_fallback = False
+                if conflict_fallback and log is not None:
+                    log.emit(f"{link.ip} 地址冲突，改用网卡 {link.index} 出站发现")
                 outbound[link] = sock
             except OSError as exc:
                 sock.close()
@@ -228,7 +241,10 @@ class DiscoveryWorker(QObject):
                     self.force_probe = False
                     if self.config.may_control():
                         for link, sender in outbound.items():
-                            packet = discovery_datagram({**self._pid(link.wifi), "kind": "probe"})
+                            reply_net = (str(link.address.network)
+                                         if link.state == "Duplicate" else "")
+                            packet = discovery_datagram(
+                                {**self._pid(link.wifi, reply_net), "kind": "probe"})
                             try:
                                 sender.sendto(packet, (link.broadcast, port))
                             except OSError:
@@ -258,11 +274,25 @@ class DiscoveryWorker(QObject):
         if obj.get("kind") == "probe":
             if self.config.may_be_controlled() and self.config.get("allow_connection"):
                 peer = ipaddress.IPv4Address(addr[0])
+                # 探测方地址冲突时源 IP 是链路本地地址，单播回不去；按它要求的
+                # 网段广播回复，只有它的发现 socket 监听在该网段的那个端口上。
+                reply_net = str(obj.get("reply_net") or "")
+                try:
+                    requested = ipaddress.IPv4Network(reply_net, strict=False) if reply_net else None
+                except ValueError:
+                    requested = None
                 for interface, sender in outbound.items():
-                    if peer not in interface.address.network:
-                        continue
+                    if requested is not None:
+                        if requested != interface.address.network:
+                            continue
+                        target = (interface.broadcast, addr[1])
+                    else:
+                        if peer not in interface.address.network:
+                            continue
+                        target = addr
                     try:
-                        sender.sendto(discovery_datagram({**self._pid(interface.wifi), "kind": "reply"}), addr)
+                        sender.sendto(discovery_datagram(
+                            {**self._pid(interface.wifi), "kind": "reply"}), target)
                     except OSError:
                         pass
         elif obj.get("kind") == "reply" and link is not None and self.config.may_control():
