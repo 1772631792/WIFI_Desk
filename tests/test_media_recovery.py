@@ -1,11 +1,57 @@
 import socket
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from wd.wd_media import DIRECT_MAGIC, HEADER_SIZE, MAX_PAYLOAD, NACK_INTERVAL, TAG_SIZE, MediaRx, MediaTx
+from wd.wd_session import ClientHandler, MEDIA_ACK_TIMEOUT, MEDIA_ACTIVE_GAP
 
 
 class MediaRecoveryTests(unittest.TestCase):
+    def test_complete_keyframe_skips_earlier_incomplete_prediction(self):
+        key, prefix = b"k" * 16, b"test"
+        for direct in (False, True):
+            with (self.subTest(direct=direct),
+                  socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receive):
+                receive.bind(("127.0.0.1", 0))
+                receive.settimeout(1)
+                tx = MediaTx("127.0.0.1", receive.getsockname()[1], key, prefix, direct=direct)
+                rx = MediaRx(key, prefix, 8, 8, sock=receive, direct=direct)
+                try:
+                    with patch.object(rx, "_deliver") as deliver:
+                        tx.send(b"first", keyframe=True, frame_id=1)
+                        rx._handle(receive.recv(4096))
+                        tx.send(b"x" * (MAX_PAYLOAD + 10), frame_id=2)
+                        rx._handle(receive.recv(4096))
+                        delayed = receive.recv(4096)
+                        tx.send(b"next keyframe", keyframe=True, frame_id=3)
+                        rx._handle(receive.recv(4096))
+                        rx._handle(delayed)
+                        self.assertEqual([item.args[0] for item in deliver.call_args_list],
+                                         [b"first", b"next keyframe"])
+                        self.assertFalse(rx.pending)
+                        self.assertEqual(rx.lost, 1)
+                finally:
+                    tx.close()
+
+    def test_media_ack_watchdog_distinguishes_blocked_video_from_idle(self):
+        handler = ClientHandler(SimpleNamespace(config={}), None, ("127.0.0.1", 0))
+        handler.media_ok = True
+        handler.media_tx = SimpleNamespace(sent_frames=5)
+        with patch("wd.wd_session.time.monotonic", return_value=10):
+            handler._receive_media_ack({"frames": 1})
+        now = 10 + MEDIA_ACK_TIMEOUT + MEDIA_ACTIVE_GAP
+        with (patch("wd.wd_session.time.monotonic", return_value=now),
+              patch.object(handler, "_media_off") as turn_off):
+            handler._receive_media_ack({"frames": 1})
+            self.assertTrue(handler._media_alive())
+            turn_off.assert_not_called()
+            handler.media_last_send = now - 0.1
+            self.assertFalse(handler._media_alive())
+            turn_off.assert_called_once()
+            handler._receive_media_ack({"frames": 2})
+            self.assertTrue(handler._media_alive())
+
     def test_nack_recovers_missing_frame_or_fragment_before_next_frame(self):
         for direct in (False, True):
             for size in (10, MAX_PAYLOAD + 10):

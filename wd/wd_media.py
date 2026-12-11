@@ -471,10 +471,19 @@ class MediaRx:
             frame_id = min(self.pending)
             entry = self.pending[frame_id]
             complete = entry["got"] == entry["count"]
+            following = frame_id == self.last_frame_id + 1
+            if not (complete and (following or entry["flags"] & (FLAG_KEY | FLAG_RAW))):
+                # 新的完整关键帧可重新开始解码，无须等前面的预测帧重传超时。
+                replacement = min((item for item, frame in self.pending.items()
+                                   if frame["got"] == frame["count"]
+                                   and frame["flags"] & (FLAG_KEY | FLAG_RAW)), default=None)
+                if replacement is not None:
+                    frame_id = replacement
+                    entry = self.pending[frame_id]
+                    complete = True
             keyframe = bool(entry["flags"] & FLAG_KEY)
             raw = bool(entry["flags"] & FLAG_RAW)
-            following = frame_id == self.last_frame_id + 1
-            if complete and (following or keyframe or raw):
+            if complete and (frame_id == self.last_frame_id + 1 or keyframe or raw):
                 self.pending.pop(frame_id)
                 payload = b"".join(entry["parts"])
                 if self.direct_key is not None:
@@ -487,6 +496,9 @@ class MediaRx:
                         self._request_keyframe()
                         continue
                     payload = content
+                if frame_id > self.last_frame_id + 1:
+                    for older in [item for item in self.pending if item < frame_id]:
+                        self.pending.pop(older)
                 self.lost += frame_id - self.last_frame_id - 1
                 self.last_frame_id = frame_id
                 self.last_frame_seq = entry["first_seq"] + entry["count"] - 1

@@ -21,6 +21,7 @@ RESUME_TTL = 120.0
 TILES_PER_MESSAGE = 128  # 留在现有协议的 8 KiB 消息头限制内
 MEDIA_GRACE = 5.0        # 首帧送达前允许的协商时间
 MEDIA_ACK_TIMEOUT = 3.0  # 超过该时长没有媒体确认就回退图块
+MEDIA_ACTIVE_GAP = 1.5  # 静止后重新开始发送时，给媒体确认一个完整的观察周期
 # 仅混合档在连续静止后恢复无损图块。
 REFINE_IDLE = 0.45
 CURSOR_INTERVAL = 0.012   # 指针位置查询间隔（约 80Hz，只发变化）
@@ -236,6 +237,8 @@ class ClientHandler:
         self.media_started = 0.0
         self.media_acked = 0.0
         self.media_acked_once = False
+        self.media_last_send = 0.0
+        self.media_progress = 0.0
         self.media_frame_id = 0
         self.encoder = None
         self._encoder_preset = None
@@ -377,6 +380,10 @@ class ClientHandler:
         if now - self.media_acked > MEDIA_ACK_TIMEOUT:
             self._media_off("视频通道超时无确认")
             return False
+        if (now - self.media_last_send <= MEDIA_ACTIVE_GAP
+                and now - self.media_progress > MEDIA_ACK_TIMEOUT):
+            self._media_off("对端持续未收到新视频帧")
+            return False
         return True
 
     def _encode_size(self, width: int, height: int):
@@ -452,6 +459,8 @@ class ClientHandler:
         self.media_started = time.monotonic()
         self.media_acked = 0.0
         self.media_acked_once = False
+        self.media_last_send = 0.0
+        self.media_progress = self.media_started
         return {"port": tx.local_port, "key": key.hex(), "nonce": prefix.hex(),
                 "epoch": self.media_epoch, "codec": self.family,
                 "mode": MEDIA_DIRECT if direct else "aes-gcm"}
@@ -565,8 +574,12 @@ class ClientHandler:
         if tx is None:
             return True
         try:
+            now = time.monotonic()
             if not tx.sent_frames:
-                self.media_started = time.monotonic()
+                self.media_started = now
+            if now - self.media_last_send > MEDIA_ACTIVE_GAP:
+                self.media_progress = now
+            self.media_last_send = now
             started = time.perf_counter()
             tx.send(encoded.data, keyframe=encoded.keyframe,
                     frame_id=self.media_frame_id,
@@ -897,7 +910,7 @@ class ClientHandler:
         while self.alive:
             now = time.perf_counter()
             if now < next_at:
-                time.sleep(min(next_at - now, 0.004))
+                time.sleep(next_at - now)
                 continue
             started = time.perf_counter()
             try:
@@ -1159,14 +1172,7 @@ class ClientHandler:
                 self._frame_ready.set()
                 self._on_key_request()
             elif typ == "MEDIA_ACK":
-                self.media_acked = time.monotonic()
-                try:
-                    self.media_lost = max(0, int(meta.get("lost", 0) or 0))
-                    self.media_err = max(0, int(meta.get("err", 0) or 0))
-                    self.media_frames = max(0, int(meta.get("frames", 0) or 0))
-                    self.media_acked_once = self.media_frames > 0
-                except (TypeError, ValueError):
-                    pass
+                self._receive_media_ack(meta)
             elif typ == "MEDIA_KEY":
                 self._on_key_request()
             elif typ == "MEDIA_OFF":
@@ -1174,6 +1180,22 @@ class ClientHandler:
             elif typ == "DISCONNECT":
                 self.server.revoke_resume(str(meta.get("resume", "")))
                 break
+
+    def _receive_media_ack(self, meta):
+        now = time.monotonic()
+        self.media_acked = now
+        try:
+            self.media_lost = max(0, int(meta.get("lost", 0) or 0))
+            self.media_err = max(0, int(meta.get("err", 0) or 0))
+            frames = int(meta.get("frames", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        if frames > self.media_frames:
+            self.media_frames = frames
+            self.media_progress = now
+            self.media_acked_once = True
+
+
 class ClientSession(QObject):
     connected = Signal(dict)
     disconnected = Signal(str)

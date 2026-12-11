@@ -501,6 +501,7 @@ class RemoteWindow(QWidget):
         self.device = device
         self.config = config
         self.canvas = QImage()
+        self._rendered_frame = None
         self._in_view = False
         self._view_timer = QTimer(self)
         self._view_timer.setSingleShot(True)
@@ -779,11 +780,13 @@ class RemoteWindow(QWidget):
                                                     math.ceil(target.height() / dpr))
         if self.view.size() != want:
             self.view.setFixedSize(want)
-        pix = _display_pixmap(self.canvas, target, dpr, sharp=clarity)
-        self.view.setPixmap(pix)
+        render_key = (self.canvas.cacheKey(), target.width(), target.height(), dpr, clarity)
+        if render_key != self._rendered_frame:
+            self.view.setPixmap(_display_pixmap(self.canvas, target, dpr, sharp=clarity))
+            self._rendered_frame = render_key
         box = self.view.size()
-        shown_w = pix.width() / dpr
-        shown_h = pix.height() / dpr
+        shown_w = target.width() / dpr
+        shown_h = target.height() / dpr
         offset = ((box.width() - shown_w) / 2.0, (box.height() - shown_h) / 2.0)
         if (shown_w, shown_h) != self._shown_size or offset != self.offset:
             self._shown_size = (shown_w, shown_h)
