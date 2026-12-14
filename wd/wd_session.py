@@ -261,9 +261,9 @@ class ClientHandler:
         self.send_lock = threading.Lock()
         self.sender = None
         self.heartbeat_thread = None
-        quality = _capture().normalize_preset(server.config.get("quality", "auto"))
+        quality = _capture().normalize_preset(server.config.get("quality", "latency"))
         if quality not in _capture().PRESETS:
-            quality = "auto"
+            quality = "latency"
         self.quality = quality
         # 混合档走图块通道；视频通道保留但不发帧，切回其它档位能立刻恢复。
         self.tile_mode = bool(_capture().PRESETS[quality].get("hybrid", False))
@@ -1349,13 +1349,13 @@ class ClientSession(QObject):
     cursor_visible = Signal(bool)
     cursor_moved = Signal()
 
-    def __init__(self, config, device: dict, quality: str = "auto", parent=None,
+    def __init__(self, config, device: dict, quality: str = "latency", parent=None,
                  resume_token: str = ""):
         super().__init__(parent)
         self.config = config
         self.device = dict(device)
         quality = _capture().normalize_preset(quality)
-        self.quality = quality if quality in _capture().PRESETS else "auto"
+        self.quality = quality if quality in _capture().PRESETS else "latency"
         self.resume_token = str(resume_token or "")
         self.sock = None
         self.alive = True

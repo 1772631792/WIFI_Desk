@@ -17,7 +17,7 @@ DEFAULTS = {
     "discovery_port": 47381,
     "service_port": 47382,
     "theme": "dark",
-    "quality": "auto",
+    "quality": "latency",
     "media": "auto",
     "codec": "auto",
     "encoder": "",          # 上次实测选中的编码器，重连时直接用，省掉 2 秒选型
