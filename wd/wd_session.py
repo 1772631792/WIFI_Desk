@@ -1456,6 +1456,7 @@ class ClientSession(QObject):
         self.media = None
         self._input_port = 0
         self._last_tile_frame = 0
+        self._cancel_files = False
         self.media_sock = None
         self.media_epoch = 0
         self._media_floor = -1
@@ -1568,9 +1569,13 @@ class ClientSession(QObject):
         if not files:
             self.log.emit("没有可发送的文件")
             return 0
+        self._cancel_files = False
         threading.Thread(target=self._send_files, args=(files,), daemon=True,
                          name="wd-file-tx").start()
         return len(files)
+
+    def cancel_files(self):
+        self._cancel_files = True
 
     def _send_files(self, paths):
         for path in paths:
@@ -1594,6 +1599,9 @@ class ClientSession(QObject):
             try:
                 with open(path, "rb") as handle:
                     while self.alive:
+                        if self._cancel_files:
+                            ok = False
+                            break
                         chunk = handle.read(FILE_CHUNK_SIZE)
                         if not chunk:
                             break

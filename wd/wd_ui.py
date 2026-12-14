@@ -419,9 +419,9 @@ def _display_pixmap(img: QImage, target: QSize, dpr: float, sharp: bool = False)
             interp = cv2.INTER_AREA if target.width() * 2 < img.width() else cv2.INTER_CUBIC
             small = cv2.resize(src, (target.width(), target.height()), interpolation=interp)
             # 较小窗口的字最容易被缩软。大画布保留单次缩放以减少界面线程开销。
-            if sharp and target.width() * target.height() <= 1280 * 720:
+            if sharp and target.width() * target.height() <= 1920 * 1080:
                 soft = cv2.GaussianBlur(small, (3, 3), 0)
-                small = cv2.addWeighted(small, 1.18, soft, -0.18, 0)
+                small = cv2.addWeighted(small, 1.14, soft, -0.14, 0)
             view = QImage(small.data, target.width(), target.height(),
                           int(small.strides[0]), fmt)
             view._wd_rgb = small
@@ -532,8 +532,8 @@ class RemoteWindow(QWidget):
         self._pointer_over_frame = False
         self._cursor_key = None
         self._cursor_rect = None
-        self.zoom = "fit"
-        self._prev_zoom = "fit"
+        self.zoom = self._saved_zoom()
+        self._prev_zoom = self.zoom
         self.remote_size = (1280, 720)
         self._down_vks = set()
         self._down_buttons = set()
@@ -670,6 +670,11 @@ class RemoteWindow(QWidget):
         self.transfer_label = QLabel("")
         self.transfer_label.setObjectName("subtext")
         self.transfer_label.hide()
+        self.cancel_file_btn = QPushButton("取消")
+        self.cancel_file_btn.setObjectName("ghost")
+        self.cancel_file_btn.setToolTip("取消当前文件传输")
+        self.cancel_file_btn.clicked.connect(lambda: self.client.cancel_files())
+        self.cancel_file_btn.hide()
         self.input_btn = QPushButton("只看")
         self.input_btn.setObjectName("ghost")
         self.input_btn.clicked.connect(self._toggle_view_only)
@@ -682,8 +687,8 @@ class RemoteWindow(QWidget):
         close_btn = QPushButton("断开")
         close_btn.setObjectName("danger")
         close_btn.clicked.connect(self.close)
-        for widget in (stats_btn, file_btn, self.transfer_label, self.input_btn, snapshot_btn,
-                       self.full_btn, close_btn):
+        for widget in (stats_btn, file_btn, self.transfer_label, self.cancel_file_btn,
+                       self.input_btn, snapshot_btn, self.full_btn, close_btn):
             bar.addWidget(widget)
         self.toolbar_timer = QTimer(self)
         self.toolbar_timer.setSingleShot(True)
@@ -798,8 +803,30 @@ class RemoteWindow(QWidget):
         if self.config is not None:
             self.config.set("quality", preset)
 
+    def _saved_zoom(self):
+        try:
+            state = self.config.get("window_state", {}) or {}
+            if isinstance(state, dict):
+                entry = state.get(str(self.device.get("id", ""))) or {}
+                if isinstance(entry, dict) and entry.get("zoom") in ("fit", "width", "one"):
+                    return entry["zoom"]
+        except Exception:
+            pass
+        return "fit"
+
+    def _save_window_state(self):
+        try:
+            state = self.config.get("window_state", {}) or {}
+            if not isinstance(state, dict):
+                state = {}
+            state[str(self.device.get("id", ""))] = {"zoom": self.zoom}
+            self.config.set("window_state", state)
+        except Exception:
+            pass
+
     def _on_zoom_changed(self, index: int):
         self.zoom = ("fit", "width", "one")[index]
+        self._save_window_state()
         if self.zoom != "fit":
             self.scroll.horizontalScrollBar().setValue(0)
             self.scroll.verticalScrollBar().setValue(0)
@@ -830,7 +857,7 @@ class RemoteWindow(QWidget):
             self.view.setFixedSize(want)
         render_key = (self.canvas.cacheKey(), target.width(), target.height(), dpr, clarity)
         if render_key != self._rendered_frame:
-            self._rendered_pixmap = _display_pixmap(self.canvas, target, dpr, sharp=clarity)
+            self._rendered_pixmap = _display_pixmap(self.canvas, target, dpr, sharp=True)
             self._rendered_frame = render_key
         box = self.view.size()
         shown_w = target.width() / dpr
@@ -897,7 +924,8 @@ class RemoteWindow(QWidget):
     def mouse_wheel(self, event):
         delta = event.angleDelta().y()
         if delta and self._accepts_input():
-            self._send_input({"a": "wheel", "delta": 120 if delta > 0 else -120})
+            # 保留原始滚动量，高精度滚轮（240/360）不再被压成一格。
+            self._send_input({"a": "wheel", "delta": int(delta)})
 
     def key_press(self, event):
         if not self._accepts_keyboard():
@@ -963,16 +991,23 @@ class RemoteWindow(QWidget):
         sent = int(info.get("sent", 0) or 0)
         state = str(info.get("state", ""))
         speed = float(info.get("speed", 0) or 0)
-        if state == "done" or (not state and sent >= size):
-            self.transfer_label.setText(f"已发送 {name}")
-            QTimer.singleShot(4000, self.transfer_label.hide)
-        elif state == "failed":
-            self.transfer_label.setText(f"{name} 发送中断")
-            QTimer.singleShot(4000, self.transfer_label.hide)
-        else:
+        active = state == "progress" or (not state and sent < size)
+        self._transfer_active = active
+        if active:
             speed_txt = f" {speed / 1048576:.1f} MB/s" if speed > 0 else ""
-            self.transfer_label.setText(
-                f"发送 {name} {sent * 100 // size}%{speed_txt}（画面降帧）")
+            self._transfer_text = f"发送 {name} {sent * 100 // size}%{speed_txt}"
+            self.transfer_label.setText(f"{self._transfer_text}（画面降帧）")
+            self.cancel_file_btn.show()
+        else:
+            self.cancel_file_btn.hide()
+            self._transfer_text = ""
+            if state == "failed":
+                self.transfer_label.setText(f"{name} 发送中断")
+            else:
+                self.transfer_label.setText(f"已发送 {name}")
+            QTimer.singleShot(4000, self.transfer_label.hide)
+        if self.isFullScreen():
+            self.mini_label.setText(self._transfer_text or f"已发送 {name}")
         self.transfer_label.show()
 
     def dragEnterEvent(self, event):
@@ -1216,9 +1251,12 @@ class RemoteWindow(QWidget):
         input_ack = data.get("input_ack")
         input_txt = f"   点击确认 {input_ack:.1f} ms" if input_ack is not None else ""
         if self.isFullScreen():
-            self.mini_label.setText(
-                f"{data.get('mode', '-')} · {data.get('fps', 0)} FPS · "
-                f"延迟 {data.get('rtt', 0)} ms")
+            if getattr(self, "_transfer_active", False):
+                self.mini_label.setText(getattr(self, "_transfer_text", "传输中"))
+            else:
+                self.mini_label.setText(
+                    f"{data.get('mode', '-')} · {data.get('fps', 0)} FPS · "
+                    f"延迟 {data.get('rtt', 0)} ms")
         self.stat_text.setText(
             f"FPS {data.get('fps', 0)}   RTT {data.get('rtt', 0)} ms{input_txt}   "
             f"{data.get('kbps', 0)} kbps{dec_txt}   JPEG 质量 {qf or '-'}   "
