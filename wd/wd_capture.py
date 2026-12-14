@@ -39,9 +39,11 @@ PRESETS = {
               "full_chroma": False, "zlib_level": 1, "bitrate": 80_000_000, "crf": 16,
               "hybrid": False, "chroma": "420", "prefer_hardware": True,
               "max_width": 1920, "max_height": 1080},
-    "latency": {"tile": 160, "fps": 60, "quality": 92, "dynamic_ratio": 0.35,
+    # 流畅优先：固定 1080p + 60 FPS 硬件编码，参数比超清更轻，优先保帧率。
+    "latency": {"tile": 96, "fps": 60, "quality": 92, "dynamic_ratio": 0.55,
                 "full_chroma": False, "zlib_level": 1, "bitrate": 60_000_000, "crf": 18,
-                "hybrid": False, "chroma": "420", "prefer_hardware": True, "fast": True},
+                "hybrid": False, "chroma": "420", "prefer_hardware": True,
+                "max_width": 1920, "max_height": 1080},
     "power": {"tile": 192, "fps": 15, "quality": 75, "dynamic_ratio": 0.55,
               "full_chroma": False, "zlib_level": 1, "bitrate": 6_000_000, "crf": 26,
               "hybrid": False, "chroma": "420", "codec": "libx264", "fast": True,
