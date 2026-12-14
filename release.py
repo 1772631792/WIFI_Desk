@@ -19,8 +19,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -301,6 +303,44 @@ def delete_asset(
             print(f"  覆盖旧附件 {name}")
 
 
+def _curl_upload(curl: str, url: str, path: Path, token: str,
+                 proxy: str | None, timeout: float) -> dict:
+    """用系统 curl 流式上传，避免把大文件整体读进内存。"""
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".json") as handle:
+        response_path = handle.name
+    cmd = [
+        curl, "-sS", "--fail-with-body", "-X", "POST",
+        "-H", f"Authorization: Bearer {token}",
+        "-H", "Accept: application/vnd.github+json",
+        "-H", "X-GitHub-Api-Version: 2022-11-28",
+        "-H", "Content-Type: application/octet-stream",
+        "--data-binary", f"@{path}",
+        "--max-time", str(int(timeout)),
+        "-o", response_path,
+        "-w", "%{http_code} %{speed_upload}",
+        url,
+    ]
+    if proxy:
+        cmd[1:1] = ["--proxy", proxy]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        parts = result.stdout.strip().split()
+        code = parts[0] if parts else ""
+        speed = float(parts[1]) if len(parts) > 1 else 0.0
+        if result.returncode != 0 or not code.startswith("2"):
+            detail = Path(response_path).read_text("utf-8", "replace")[:300]
+            raise ReleaseError(f"上传 {path.name} 失败：HTTP {code} {detail}")
+        data = json.loads(Path(response_path).read_text("utf-8") or "{}")
+        if speed:
+            print(f"  curl 上传速度 {speed / 1024:.0f} KB/s")
+        return data if isinstance(data, dict) else {}
+    finally:
+        try:
+            os.remove(response_path)
+        except OSError:
+            pass
+
+
 def upload_asset(
     opener: urllib.request.OpenerDirector,
     repo: str,
@@ -308,12 +348,16 @@ def upload_asset(
     path: Path,
     token: str,
     timeout: float = 600,
+    proxy: str | None = None,
 ) -> dict:
     delete_asset(opener, repo, release_id, path.name, token)
     url = (
         f"{UPLOAD}/repos/{repo}/releases/{release_id}/assets?"
         + urllib.parse.urlencode({"name": path.name})
     )
+    curl = shutil.which("curl")
+    if curl:
+        return _curl_upload(curl, url, path, token, proxy, timeout)
     status, data = request(
         opener,
         "POST",
@@ -403,7 +447,8 @@ def main() -> None:
             continue
         for attempt in range(1, max(1, args.retries) + 1):
             try:
-                data = upload_asset(opener, args.repo, release_id, path, token, args.timeout)
+                data = upload_asset(opener, args.repo, release_id, path, token,
+                                    args.timeout, proxy=proxy)
             except ReleaseError as exc:
                 if attempt >= args.retries:
                     raise
