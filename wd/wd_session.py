@@ -1115,7 +1115,10 @@ class ClientHandler:
                     self.hybrid_video = False
                     screen.prev = None
                 refresh = True
-            if cur is None or (serial == last_serial and not refresh):
+            # 静止时降到 8 FPS 保活（重复最后一帧），把带宽让给变化画面；
+            # 有变化时立即按采集帧率发送。
+            idle = serial == last_serial and not refresh
+            if cur is None or (idle and now - last_sent_at < 0.125):
                 self._frame_ready.wait(0.02)
                 continue
             last_serial = serial
