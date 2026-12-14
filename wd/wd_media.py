@@ -234,11 +234,11 @@ class MediaTx:
         self._pace_at = after
 
     def send(self, payload: bytes, keyframe: bool = False, raw: bool = False,
-             frame_id: int = 0, cursor: bool = False):
+             frame_id: int = 0, cursor: bool = False, tiles: bool = False):
         if len(payload) > MAX_FRAME_BYTES:
             raise ValueError("视频帧过大")
         flags = ((FLAG_KEY if keyframe else 0) | (FLAG_RAW if raw else 0)
-                 | (FLAG_CURSOR if cursor else 0))
+                 | (FLAG_CURSOR if cursor else 0) | (FLAG_TILES if tiles else 0))
         frame_id &= 0xFFFFFFFF
         limit = MAX_PAYLOAD
         magic = MAGIC
@@ -282,8 +282,8 @@ class MediaTx:
 class MediaRx:
     def __init__(self, key: bytes, nonce_prefix: bytes, width: int, height: int,
                  epoch: int = 1, on_frame=None, on_snapshot=None, on_keyframe=None,
-                 sock=None, peer=None, codec: str = "h264", on_cursor=None, direct=False,
-                 display_bgra=False):
+                 sock=None, peer=None, codec: str = "h264", on_cursor=None, on_tiles=None,
+                 direct=False, display_bgra=False):
         self.width = int(width)
         self.height = int(height)
         self.epoch = int(epoch)
@@ -304,6 +304,7 @@ class MediaRx:
         self.on_snapshot = on_snapshot
         self.on_keyframe = on_keyframe
         self.on_cursor = on_cursor
+        self.on_tiles = on_tiles
         ipv6 = peer is not None and len(peer) == 4
         self.sock = sock or socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)
@@ -509,18 +510,19 @@ class MediaRx:
             entry = self.pending[frame_id]
             complete = entry["got"] == entry["count"]
             following = frame_id == self.last_frame_id + 1
-            if not (complete and (following or entry["flags"] & (FLAG_KEY | FLAG_RAW))):
+            if not (complete and (following or entry["flags"] & (FLAG_KEY | FLAG_RAW | FLAG_TILES))):
                 # 新的完整关键帧可重新开始解码，无须等前面的预测帧重传超时。
                 replacement = min((item for item, frame in self.pending.items()
                                    if frame["got"] == frame["count"]
-                                   and frame["flags"] & (FLAG_KEY | FLAG_RAW)), default=None)
+                                   and frame["flags"] & (FLAG_KEY | FLAG_RAW | FLAG_TILES)), default=None)
                 if replacement is not None:
                     frame_id = replacement
                     entry = self.pending[frame_id]
                     complete = True
             keyframe = bool(entry["flags"] & FLAG_KEY)
             raw = bool(entry["flags"] & FLAG_RAW)
-            if complete and (frame_id == self.last_frame_id + 1 or keyframe or raw):
+            tiles = bool(entry["flags"] & FLAG_TILES)
+            if complete and (frame_id == self.last_frame_id + 1 or keyframe or raw or tiles):
                 self.pending.pop(frame_id)
                 payload = b"".join(entry["parts"])
                 if self.direct_key is not None:
@@ -540,7 +542,8 @@ class MediaRx:
                 self.last_frame_id = frame_id
                 self.last_frame_seq = entry["first_seq"] + entry["count"] - 1
                 self._deliver(payload, keyframe, raw,
-                              bool(entry["flags"] & FLAG_CURSOR))
+                              bool(entry["flags"] & FLAG_CURSOR),
+                              bool(entry["flags"] & FLAG_TILES))
                 continue
             since = entry["last_part"] if not complete else entry["at"]
             if len(self.pending) <= 8 and now - since < REPAIR_WINDOW:
@@ -601,7 +604,15 @@ class MediaRx:
         if entry["got"] == entry["count"]:
             self._drain(now)
 
-    def _deliver(self, payload: bytes, keyframe: bool, raw: bool, cursor: bool = True):
+    def _deliver(self, payload: bytes, keyframe: bool, raw: bool, cursor: bool = True,
+                 tiles: bool = False):
+        if tiles:
+            if self.on_tiles:
+                try:
+                    self.on_tiles(payload, self.last_frame_id)
+                except Exception:
+                    pass
+            return
         if cursor != self.cursor_visible:
             self.cursor_visible = cursor
             if self.on_cursor:

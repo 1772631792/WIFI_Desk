@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import socket
+import struct
 import threading
 import time
 import zlib
@@ -236,6 +237,18 @@ class ServerSession(QObject):
         with self.lock:
             if self.active is handler:
                 self.active = None
+
+
+def _pack_tiles(messages):
+    """把一帧图块/JPEG 消息打包成一个 UDP 载荷。"""
+    parts = [struct.pack(">H", len(messages))]
+    for typ, payload, meta in messages:
+        blob = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+        kind = 0 if typ == "FRAME_TILES" else 1
+        parts.append(struct.pack(">BII", kind, len(blob), len(payload)))
+        parts.append(blob)
+        parts.append(payload)
+    return b"".join(parts)
 
 
 class ClientHandler:
@@ -728,6 +741,19 @@ class ClientHandler:
                 }))
                 size += len(blob)
             self.mode = "TILE无损"
+        # 媒体通道已建立时图块也走明文 UDP；否则回退 TCP。
+        if self.media_ok and self.media_tx is not None:
+            frame_id = (self.media_frame_id + 1) & 0xFFFFFFFF
+            self.media_frame_id = frame_id
+            bundle = _pack_tiles(messages)
+            try:
+                self.media_tx.send(bundle, tiles=True, frame_id=frame_id,
+                                   cursor=getattr(screen, "cursor_visible", True))
+            except (OSError, ValueError):
+                return False, jpeg_active, False
+            self.frames += 1
+            self.bytes_frame += len(bundle)
+            return True, use_jpeg, False
         # 整帧作为一个批次入队：队里已有未发完的旧帧时直接丢弃旧帧。
         if not self.sender or not self.sender.send_batch(messages, video=True):
             return False, jpeg_active, False
@@ -1355,6 +1381,7 @@ class ClientSession(QObject):
         self.last_stat = time.monotonic()
         self.media = None
         self._input_port = 0
+        self._last_tile_frame = 0
         self.media_sock = None
         self.media_epoch = 0
         self._media_floor = -1
@@ -1586,7 +1613,8 @@ class ClientSession(QObject):
             rx = wd_media.MediaRx(
                 key, nonce, w, h, epoch,
                 on_frame=self._on_media_rgb, on_snapshot=self._on_media_rgb,
-                on_keyframe=self._media_key, sock=sock, peer=(peer[0], port, *peer[2:]),
+                on_keyframe=self._media_key, on_tiles=self._on_tiles,
+                sock=sock, peer=(peer[0], port, *peer[2:]),
                 codec=str(info.get("codec", "h264") or "h264"),
                 on_cursor=self._on_cursor, direct=direct, display_bgra=True)
             self.media_epoch = epoch
@@ -1631,6 +1659,52 @@ class ClientSession(QObject):
         except RuntimeError:
             pass
 
+    def _on_tiles(self, bundle, frame_id):
+        if frame_id <= self._last_tile_frame:
+            return
+        if self._last_tile_frame and frame_id > self._last_tile_frame + 1:
+            # UDP 丢了一帧，差分参考画面已错位，请求完整帧。
+            self._last_tile_frame = frame_id
+            self.resync()
+            return
+        self._last_tile_frame = frame_id
+        try:
+            count = struct.unpack(">H", bundle[:2])[0]
+            offset = 2
+            decoded = []
+            for _ in range(count):
+                kind, mlen, plen = struct.unpack(">BII", bundle[offset:offset + 9])
+                offset += 9
+                meta = json.loads(bundle[offset:offset + mlen].decode("utf-8"))
+                offset += mlen
+                payload = bundle[offset:offset + plen]
+                offset += plen
+                decoded.append((kind, meta, payload))
+        except (struct.error, ValueError, UnicodeDecodeError):
+            self.resync()
+            return
+        for kind, meta, payload in decoded:
+            if kind == 0:
+                if not self._apply_tiles(meta, payload):
+                    self.resync()
+                    return
+            else:
+                img = QImage.fromData(payload)
+                if img.isNull():
+                    self.resync()
+                    return
+                with self.canvas_lock:
+                    self.canvas = img.convertToFormat(QImage.Format_RGB888)
+        with self.canvas_lock:
+            frame_copy = self.canvas.copy()
+        with self.frame_lock:
+            self.stream_size = (frame_copy.width(), frame_copy.height())
+            self.mode = "TILE无损"
+            notify = self.latest_frame is None
+            self.latest_frame = frame_copy
+        if notify:
+            self.frame_ready.emit()
+
     def _on_media_rgb(self, rgb, frame_id):
         if rgb is None:
             return
@@ -1649,6 +1723,8 @@ class ClientSession(QObject):
             if frame_id <= self._media_floor:
                 return
             self._last_media_frame = frame_id
+            # 视频帧也占用同一个 frame_id；同步推进图块帧号，避免混合档误判丢帧。
+            self._last_tile_frame = max(self._last_tile_frame, frame_id)
             self.stream_size = (width, height)
             self.mode = "H.265" if self.codec_name == "hevc" else "H.264"
             notify = self.latest_frame is None
