@@ -32,8 +32,9 @@ CANDIDATES = {
 _NV12_CODECS = {"h264_qsv", "h264_mf", "h264_nvenc", "h264_amf",
                 "hevc_qsv", "hevc_mf", "hevc_nvenc", "hevc_amf"}
 
-# 4:4:4 目前只有软件编码器可靠支持；硬件编码器基本停在 4:2:0。
-_444_CODECS = {"libx264", "libx264rgb", "libx265"}
+# 4:4:4 优先让硬件 HEVC 参与（NVENC/QSV 支持 yuv444p，能跑 1080p60），
+# 硬件不可用或 benchmark 失败时仍回退到软件 4:4:4。
+_444_CODECS = {"libx264", "libx264rgb", "libx265", "hevc_nvenc", "hevc_qsv"}
 
 # OpenCV/PyAV 的 RGB→YUV 走 BT.601 limited range；显式写进码流，避免解码端按
 # 未指定范围猜测，出现发灰或发黑。
@@ -182,14 +183,14 @@ def select_encoder(width: int, height: int, fps: int, bitrate: int,
     """实测选编码器：能跟上帧率的前提下优先 H.265（同画质更省带宽）。
 
     sample 传入真实抓屏帧时按内容实测；否则用空白图，容易低估复杂画面的耗时。
-    chroma="444" 时只考虑软件 4:4:4 编码器，硬件编码器不参与。
+    chroma="444" 时优先硬件 HEVC 4:4:4，失败再回退软件 4:4:4。
     """
     family = family if family in CANDIDATES else "auto"
     families = ("hevc", "h264") if family == "auto" else (family,)
     results = []
     for fam in families:
         for name, hardware, options in CANDIDATES.get(fam, ()):
-            if chroma == "444" and (hardware or name not in _444_CODECS):
+            if chroma == "444" and name not in _444_CODECS:
                 continue
             if chroma != "444" and name == "libx264rgb":
                 continue

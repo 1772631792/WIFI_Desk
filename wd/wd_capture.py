@@ -25,20 +25,19 @@ _CAMERA_LOCK = threading.Lock()
 PRESETS = {
     "auto": {"tile": 96, "fps": 60, "quality": 96, "dynamic_ratio": 0.55,
              "full_chroma": True, "zlib_level": 1, "bitrate": 60_000_000, "crf": 16,
-             "hybrid": False, "chroma": "444", "codec": "libx264rgb"},
+             "hybrid": False, "chroma": "444", "prefer_hardware": True},
     "office": {"tile": 64, "fps": 30, "quality": 96, "dynamic_ratio": 0.85,
                "full_chroma": True, "zlib_level": 1, "bitrate": 36_000_000, "crf": 16,
-               "hybrid": True, "chroma": "444", "codec": "libx264rgb"},
-    # 清晰优先：静止和滚动都走软件 4:4:4。
-    # 4:4:4 保留 ClearType 的彩色边缘，代价是比 4:2:0 多 20%~40% 码率。
+               "hybrid": True, "chroma": "444", "prefer_hardware": True},
+    # 清晰优先：固定软件 4:4:4，保留 ClearType 彩色边缘；CPU 负载高于硬件档。
     "clarity": {"tile": 64, "fps": 30, "quality": 98, "dynamic_ratio": 0.55,
                 "full_chroma": True, "zlib_level": 1, "bitrate": 70_000_000, "crf": 14,
                 "hybrid": False, "chroma": "444", "codec": "libx264rgb"},
     # 1080P 超清（内部 key 保留 qhd60 兼容旧配置）：最高 1080p、目标 60 FPS。
-    # RGB 4:4:4 保留代码、终端和 ClearType 文字的彩色边缘。
+    # 4:4:4 优先硬件 HEVC，硬件不支持时回退软件编码。
     "qhd60": {"tile": 64, "fps": 60, "quality": 96, "dynamic_ratio": 0.55,
               "full_chroma": True, "zlib_level": 1, "bitrate": 80_000_000, "crf": 14,
-              "hybrid": False, "chroma": "444", "codec": "libx264rgb",
+              "hybrid": False, "chroma": "444", "prefer_hardware": True,
               "max_width": 1920, "max_height": 1080},
     "latency": {"tile": 160, "fps": 60, "quality": 82, "dynamic_ratio": 0.35,
                 "full_chroma": False, "zlib_level": 1, "bitrate": 36_000_000, "crf": 21,

@@ -96,7 +96,7 @@ class QualityTests(unittest.TestCase):
         source[24:156, 48:272:4] = (230, 70, 120)
         source[24:156, 50:272:4] = (65, 185, 240)
         encoder = H264Encoder(
-            320, 180, preset["fps"], preset["bitrate"], codec=preset["codec"],
+            320, 180, preset["fps"], preset["bitrate"], codec="libx264rgb",
             crf=preset["crf"], chroma=preset["chroma"],
         )
         decoder = H264Decoder()
