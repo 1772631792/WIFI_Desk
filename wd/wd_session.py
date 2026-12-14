@@ -330,6 +330,11 @@ class ClientHandler:
         self._stream_preset = None
         self._slow_streak = 0
         self._fast_streak = 0
+        # 切档时后台预建编码器：旧编码器继续出画，新编码器就绪后无缝切换。
+        self._pending_encoder = None
+        self._pending_preset = ""
+        self._encoder_lock = threading.Lock()
+        self._building_encoder = False
 
     def stop(self):
         self.alive = False
@@ -577,6 +582,56 @@ class ClientHandler:
         if text:
             self._send("CLIP_TEXT", text.encode("utf-8"), priority=True)
 
+    def _make_encoder(self, ew, eh, fps, bitrate, crf, chroma,
+                      codec_hint, prefer_hardware, fast, sample):
+        """创建编码器；硬件不可用时回退软件。可在发送线程或后台预建线程调用。"""
+        from . import wd_codec
+        cached = ""
+        if prefer_hardware:
+            cached = str(self.server.config.get("encoder_latency", "") or "")
+        family = str(self.server.config.get("codec", "auto") or "auto").lower()
+        options = dict(crf=crf, family=family, fast=fast, chroma=chroma,
+                       sample=sample, prefer_hardware=prefer_hardware)
+        try:
+            encoder = wd_codec.H264Encoder(ew, eh, fps, bitrate,
+                                           codec=codec_hint or cached, **options)
+        except Exception:
+            if not prefer_hardware or codec_hint or not cached:
+                raise
+            encoder = wd_codec.H264Encoder(ew, eh, fps, bitrate, codec="libx264", **options)
+            cached = ""
+        if prefer_hardware and not codec_hint and not cached:
+            self.server.config.set("encoder_latency", encoder.name)
+        return encoder
+
+    def _start_encoder_build(self, ew, eh, fps, bitrate, crf, chroma,
+                             codec_hint, prefer_hardware, fast, preset, sample):
+        """后台预建新编码器；旧编码器继续出画，建好后由发送线程无缝切换。"""
+        if self._building_encoder:
+            return
+        self._building_encoder = True
+
+        def worker():
+            try:
+                encoder = self._make_encoder(ew, eh, fps, bitrate, crf, chroma,
+                                             codec_hint, prefer_hardware, fast, sample)
+            except Exception as exc:
+                self.server.log.emit(f"预建编码器失败：{type(exc).__name__}: {exc}")
+                return
+            finally:
+                self._building_encoder = False
+            with self._encoder_lock:
+                old = self._pending_encoder
+                self._pending_encoder = encoder
+                self._pending_preset = preset
+            if old:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True, name="wd-enc-build").start()
+
     def _send_video(self, screen, cur) -> bool:
         with self.capture_lock:
             preset = self.quality
@@ -590,6 +645,32 @@ class ClientHandler:
             ew, eh = self._encode_size(cur.shape[1], cur.shape[0])
         codec_hint = codec_hint or self.force_codec
         try:
+            # 后台建好的新编码器就绪后无缝切换，旧编码器在切换前继续出画。
+            with self._encoder_lock:
+                pending = self._pending_encoder
+                pending_preset = self._pending_preset
+                if pending is not None:
+                    self._pending_encoder = None
+            if pending is not None:
+                old = self.encoder
+                previous = self.family
+                self.encoder = pending
+                self._encoder_preset = pending_preset
+                self.family = pending.family
+                if old:
+                    try:
+                        old.close()
+                    except Exception:
+                        pass
+                if pending.family != previous:
+                    self._send("MEDIA_CODEC", codec=pending.family, priority=True)
+                chroma_label = "·4:4:4" if pending.chroma == "444" else ""
+                self.codec_name = (f"{pending.name}"
+                                   f"{'(硬件)' if pending.hardware else '(软件)'}"
+                                   f"{chroma_label}")
+                self.server.log.emit(
+                    f"视频编码：{self.codec_name} {pending.width}x{pending.height}"
+                    f"@{self._effective_fps()}")
             stale = (self.encoder is None
                      or self._encoder_preset != preset
                      or self.encoder.width != ew
@@ -598,46 +679,35 @@ class ClientHandler:
                      or self.encoder.chroma != chroma
                      or (not self.encoder.hardware and self.encoder.fast != fast))
             if stale:
-                old, self.encoder = self.encoder, None
-                previous = self.family
-                if old:
-                    old.close()
-                from . import wd_codec
-                cached = old.name if old else ""
-                if prefer_hardware and self._encoder_preset != preset:
-                    cached = str(self.server.config.get("encoder_latency", "") or "")
-                family = str(self.server.config.get("codec", "auto") or "auto").lower()
-                options = dict(crf=crf, family=family, fast=fast, chroma=chroma,
-                               sample=cur, prefer_hardware=prefer_hardware)
-                try:
-                    encoder = wd_codec.H264Encoder(ew, eh, fps, bitrate,
-                                                   codec=codec_hint or cached, **options)
-                except Exception:
-                    if not prefer_hardware or codec_hint or not cached:
-                        raise
-                    encoder = wd_codec.H264Encoder(ew, eh, fps, bitrate, codec="libx264", **options)
-                    cached = ""
-                if prefer_hardware and not codec_hint and not cached:
-                    self.server.config.set("encoder_latency", encoder.name)
-                self.encoder = encoder
-                self._encoder_preset = preset
-                self.family = encoder.family
-                if encoder.family != previous:
-                    # 中途换了编码格式，主控端要重建对应解码器。
-                    self._send("MEDIA_CODEC", codec=encoder.family, priority=True)
-                chroma_label = "·4:4:4" if encoder.chroma == "444" else ""
-                self.codec_name = (f"{encoder.name}"
-                                   f"{'(硬件)' if encoder.hardware else '(软件)'}"
-                                   f"{chroma_label}")
-                self.server.log.emit(
-                    f"视频编码：{self.codec_name} {ew}x{eh}@{self._effective_fps()}")
+                if self.encoder is not None:
+                    # 有旧编码器：后台建新编码器，旧编码器继续出画，建好后无缝切换。
+                    self._start_encoder_build(ew, eh, fps, bitrate, crf, chroma,
+                                              codec_hint, prefer_hardware, fast, preset, cur)
+                else:
+                    # 首次连接没有旧画面可保留，同步建。
+                    previous = self.family
+                    encoder = self._make_encoder(ew, eh, fps, bitrate, crf, chroma,
+                                                 codec_hint, prefer_hardware, fast, cur)
+                    self.encoder = encoder
+                    self._encoder_preset = preset
+                    self.family = encoder.family
+                    if encoder.family != previous:
+                        self._send("MEDIA_CODEC", codec=encoder.family, priority=True)
+                    chroma_label = "·4:4:4" if encoder.chroma == "444" else ""
+                    self.codec_name = (f"{encoder.name}"
+                                       f"{'(硬件)' if encoder.hardware else '(软件)'}"
+                                       f"{chroma_label}")
+                    self.server.log.emit(
+                        f"视频编码：{self.codec_name} {ew}x{eh}@{self._effective_fps()}")
             encoder = self.encoder
             if encoder is None:
                 return True
-            if abs(bitrate - encoder.bitrate) > max(300_000, encoder.bitrate * 0.12):
-                encoder.set_quality(crf, bitrate)
-            elif abs(crf - encoder.crf) >= 2:
-                encoder.set_quality(crf, bitrate)
+            # 后台预建期间不要动旧编码器，避免它被重建造成卡顿。
+            if not (self._building_encoder or self._pending_encoder is not None):
+                if abs(bitrate - encoder.bitrate) > max(300_000, encoder.bitrate * 0.12):
+                    encoder.set_quality(crf, bitrate)
+                elif abs(crf - encoder.crf) >= 2:
+                    encoder.set_quality(crf, bitrate)
             started = time.perf_counter()
             encoded = encoder.encode(cur)
             if encoded is None:
