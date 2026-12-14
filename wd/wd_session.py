@@ -331,6 +331,7 @@ class ClientHandler:
         self._stream_preset = None
         self._slow_streak = 0
         self._fast_streak = 0
+        self._last_active_at = 0.0
         # 切档时后台预建编码器：旧编码器继续出画，新编码器就绪后无缝切换。
         self._pending_encoder = None
         self._pending_preset = ""
@@ -1186,10 +1187,13 @@ class ClientHandler:
                     self.hybrid_video = False
                     screen.prev = None
                 refresh = True
-            # 静止时降到 8 FPS 保活（重复最后一帧），把带宽让给变化画面；
-            # 有变化时立即按采集帧率发送。
+            # 静止时保持 20 FPS 保活（重复最后一帧），避免帧率掉到 0 或个位数；
+            # 运动结束后先保持 0.5 秒高帧率再降速，过渡更平滑。
             idle = serial == last_serial and not refresh
-            if cur is None or (idle and now - last_sent_at < 0.125):
+            if not idle:
+                self._last_active_at = now
+            settling = idle and now - self._last_active_at <= 0.5
+            if cur is None or (idle and not settling and now - last_sent_at < 0.05):
                 self._frame_ready.wait(0.02)
                 continue
             last_serial = serial
