@@ -3,6 +3,7 @@ import ipaddress
 import json
 import os
 import secrets
+import select
 import socket
 import struct
 import threading
@@ -27,7 +28,7 @@ INPUT_CAPTURE_WINDOW = 0.080
 INPUT_CAPTURE_INTERVAL = 1.0 / 60
 # 仅混合档在连续静止后恢复无损图块。
 REFINE_IDLE = 0.45
-CURSOR_INTERVAL = 0.012   # 指针位置查询间隔（约 80Hz，只发变化）
+CURSOR_INTERVAL = 0.008   # 指针位置查询间隔（约 125Hz，只发变化）
 # 无损档的静止/运动切换阈值（按变化面积占比）：大范围变化交给视频保帧率，
 # 回落后补一张无损全帧把文字重新变实。
 HYBRID_MOTION = 0.45
@@ -1588,6 +1589,7 @@ class ClientSession(QObject):
             self.log.emit(f"开始发送 {name}（{size / 1048576:.1f} MB）")
             sent = 0
             ok = True
+            started = time.monotonic()
             base = int(self.sender.sent_bytes) if self.sender else 0
             try:
                 with open(path, "rb") as handle:
@@ -1599,7 +1601,10 @@ class ClientSession(QObject):
                             ok = False
                             break
                         sent += len(chunk)
-                        self.file_progress.emit({"name": name, "sent": sent, "size": size})
+                        elapsed = max(0.001, time.monotonic() - started)
+                        self.file_progress.emit({
+                            "name": name, "sent": sent, "size": size,
+                            "speed": sent / elapsed, "state": "progress"})
                         if not self._wait_outstanding(sent, base):
                             ok = False
                             break
@@ -1609,8 +1614,14 @@ class ClientSession(QObject):
             if sent != size:
                 ok = False
             self._send("FILE_END", id=file_id, ok=ok, sent=sent)
+            elapsed = max(0.001, time.monotonic() - started)
+            self.file_progress.emit({
+                "name": name, "sent": sent, "size": size, "speed": sent / elapsed,
+                "state": "done" if ok else "failed"})
             if ok:
-                self.log.emit(f"已发送 {name}（{size / 1048576:.1f} MB）")
+                self.log.emit(
+                    f"已发送 {name}（{size / 1048576:.1f} MB，"
+                    f"{sent / elapsed / 1048576:.1f} MB/s）")
             else:
                 self.log.emit(f"{name} 发送中断（{sent / 1048576:.1f}/{size / 1048576:.1f} MB）")
 
@@ -1809,14 +1820,46 @@ class ClientSession(QObject):
         self._publish_stats()
 
     def _connect_peer(self, ip, port):
-        routes = self.device.get("routes") or ((ip, port),)
-        for index, endpoint in enumerate(routes):
-            last = index == len(routes) - 1
+        routes = list(self.device.get("routes") or ((ip, port),))
+        if not routes:
+            raise OSError("没有可用连接路径")
+        if len(routes) == 1:
+            return socket.create_connection(routes[0], timeout=5)
+        # 多条路径并行连接，先连上的先用，避免串行等第一条超时。
+        pending = []
+        for endpoint in routes:
+            family = socket.AF_INET6 if len(endpoint) == 4 else socket.AF_INET
+            sock = socket.socket(family, socket.SOCK_STREAM)
+            sock.setblocking(False)
             try:
-                return socket.create_connection(endpoint, timeout=5 if last else 1)
+                sock.connect_ex(endpoint)
             except OSError:
-                if last or not self.alive:
-                    raise
+                sock.close()
+                continue
+            pending.append(sock)
+        if not pending:
+            raise OSError("所有连接路径都失败")
+        deadline = time.monotonic() + 5
+        try:
+            while pending and time.monotonic() < deadline and self.alive:
+                _, writable, failed = select.select([], pending, pending, 0.1)
+                for sock in failed:
+                    pending.remove(sock)
+                    sock.close()
+                for sock in writable:
+                    pending.remove(sock)
+                    if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                        sock.close()
+                        continue
+                    for other in pending:
+                        other.close()
+                    pending.clear()
+                    sock.setblocking(True)
+                    return sock
+        finally:
+            for sock in pending:
+                sock.close()
+        raise OSError("所有连接路径都失败")
 
     def _run(self):
         try:

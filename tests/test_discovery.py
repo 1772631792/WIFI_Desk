@@ -100,14 +100,18 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(summary, "Wi-Fi 可用（IPv6）")
         self.assertIn("192.168.0.17", details)
 
-    def test_connect_tries_alternate_address_after_wifi_timeout(self):
-        routes = (("fe80::7%14", 47382), ("192.168.39.7", 47382))
-        client = ClientSession(None, {"routes": routes})
-        expected = object()
-        with patch("wd.wd_session.socket.create_connection",
-                   side_effect=[TimeoutError, expected]) as connect:
-            self.assertIs(client._connect_peer(*routes[0]), expected)
-        self.assertEqual([item.args[0] for item in connect.call_args_list], list(routes))
+    def test_connect_parallel_routes_use_first_available(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            routes = [("127.0.0.1", 1), ("127.0.0.1", port)]
+            client = ClientSession(None, {"routes": routes})
+            connected = client._connect_peer("127.0.0.1", port)
+            try:
+                self.assertEqual(connected.getpeername()[1], port)
+            finally:
+                connected.close()
 
     def test_ipv6_reply_retains_incoming_interface_scope(self):
         worker = DiscoveryWorker(StubConfig())

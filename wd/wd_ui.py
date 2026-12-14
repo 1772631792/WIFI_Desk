@@ -961,11 +961,18 @@ class RemoteWindow(QWidget):
         name = str(info.get("name", ""))
         size = max(1, int(info.get("size", 1) or 1))
         sent = int(info.get("sent", 0) or 0)
-        if sent >= size:
+        state = str(info.get("state", ""))
+        speed = float(info.get("speed", 0) or 0)
+        if state == "done" or (not state and sent >= size):
             self.transfer_label.setText(f"已发送 {name}")
             QTimer.singleShot(4000, self.transfer_label.hide)
+        elif state == "failed":
+            self.transfer_label.setText(f"{name} 发送中断")
+            QTimer.singleShot(4000, self.transfer_label.hide)
         else:
-            self.transfer_label.setText(f"发送 {name} {sent * 100 // size}%")
+            speed_txt = f" {speed / 1048576:.1f} MB/s" if speed > 0 else ""
+            self.transfer_label.setText(
+                f"发送 {name} {sent * 100 // size}%{speed_txt}（画面降帧）")
         self.transfer_label.show()
 
     def dragEnterEvent(self, event):
