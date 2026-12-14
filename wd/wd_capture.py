@@ -24,20 +24,20 @@ _CAMERA_LOCK = threading.Lock()
 # crf 为 H.264 恒定质量：ABR 在画面突然变化时会先糊一段，CRF 立刻按内容给足码率。
 PRESETS = {
     "auto": {"tile": 96, "fps": 60, "quality": 96, "dynamic_ratio": 0.55,
-             "full_chroma": True, "zlib_level": 1, "bitrate": 60_000_000, "crf": 16,
-             "hybrid": False, "chroma": "444", "prefer_hardware": True},
+             "full_chroma": False, "zlib_level": 1, "bitrate": 30_000_000, "crf": 18,
+             "hybrid": False, "chroma": "420", "prefer_hardware": True},
     "office": {"tile": 64, "fps": 30, "quality": 96, "dynamic_ratio": 0.85,
-               "full_chroma": True, "zlib_level": 1, "bitrate": 36_000_000, "crf": 16,
-               "hybrid": True, "chroma": "444", "prefer_hardware": True},
+               "full_chroma": False, "zlib_level": 1, "bitrate": 20_000_000, "crf": 18,
+               "hybrid": True, "chroma": "420", "prefer_hardware": True},
     # 清晰优先：固定软件 4:4:4，保留 ClearType 彩色边缘；CPU 负载高于硬件档。
     "clarity": {"tile": 64, "fps": 30, "quality": 98, "dynamic_ratio": 0.55,
-                "full_chroma": True, "zlib_level": 1, "bitrate": 70_000_000, "crf": 14,
+                "full_chroma": True, "zlib_level": 1, "bitrate": 50_000_000, "crf": 14,
                 "hybrid": False, "chroma": "444", "codec": "libx264rgb"},
     # 1080P 超清（内部 key 保留 qhd60 兼容旧配置）：最高 1080p、目标 60 FPS。
-    # 4:4:4 优先硬件 HEVC，硬件不支持时回退软件编码。
+    # 硬件 4:2:0 稳定 60 FPS；要 4:4:4 请选「清晰优先」。
     "qhd60": {"tile": 64, "fps": 60, "quality": 96, "dynamic_ratio": 0.55,
-              "full_chroma": True, "zlib_level": 1, "bitrate": 80_000_000, "crf": 14,
-              "hybrid": False, "chroma": "444", "prefer_hardware": True,
+              "full_chroma": False, "zlib_level": 1, "bitrate": 40_000_000, "crf": 18,
+              "hybrid": False, "chroma": "420", "prefer_hardware": True,
               "max_width": 1920, "max_height": 1080},
     "latency": {"tile": 160, "fps": 60, "quality": 82, "dynamic_ratio": 0.35,
                 "full_chroma": False, "zlib_level": 1, "bitrate": 36_000_000, "crf": 21,

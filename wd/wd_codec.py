@@ -205,8 +205,11 @@ def select_encoder(width: int, height: int, fps: int, bitrate: int,
     budget = (1000.0 / max(1, int(fps))) * 0.55      # 给采集/发送留出余量
     eligible = [item for item in results if item[0] * 1000.0 <= budget]
     if prefer_hardware:
-        hardware = [item for item in eligible if item[3]]
-        choice = min(hardware or results, key=lambda item: item[0])
+        # 硬件编码耗时稳定且不占 CPU，即使略高于 0.55 预算也应优先（软件编码
+        # 在真实画面上会继续变慢，最终积压掉帧）。
+        hardware = [item for item in results if item[3]]
+        choice = (min(hardware, key=lambda item: item[0]) if hardware
+                  else min(results, key=lambda item: item[0]))
     elif eligible:
         # 排序依据（实测）：H.265 比 H.264 省 30%~50% 码率；
         # 同族里软件编码器用 CRF，码率控制比硬件 ABR 准，也更省带宽。

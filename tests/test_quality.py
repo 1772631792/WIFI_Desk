@@ -56,7 +56,8 @@ class QualityTests(unittest.TestCase):
             self.assertFalse(sample(245))
             self.assertTrue(sample(245))
             self.assertLess(qos.params["fps"], 60)
-            self.assertEqual(qos.params["crf"], 14)
+            # 4:2:0 档拥塞时会放宽 CRF，但不应低于基础值。
+            self.assertGreaterEqual(qos.params["crf"], qos.base["crf"])
             self.assertEqual((qos.params["max_width"], qos.params["max_height"]), (1920, 1080))
             self.assertFalse(sample(165, active=False))
             self.assertFalse(sample(165))
@@ -97,7 +98,7 @@ class QualityTests(unittest.TestCase):
         source[24:156, 50:272:4] = (65, 185, 240)
         encoder = H264Encoder(
             320, 180, preset["fps"], preset["bitrate"], codec="libx264rgb",
-            crf=preset["crf"], chroma=preset["chroma"],
+            crf=preset["crf"], chroma="444",
         )
         decoder = H264Decoder()
         display_decoder = H264Decoder(display_bgra=True)
