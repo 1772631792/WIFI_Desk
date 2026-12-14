@@ -638,8 +638,7 @@ class RemoteWindow(QWidget):
             self.quality_combo.setItemData(index, tip, Qt.ToolTipRole)
         preset_index = QUALITY_PRESETS.index(self.client.quality) if self.client.quality in QUALITY_PRESETS else 0
         self.quality_combo.setCurrentIndex(preset_index)
-        self.quality_combo.currentIndexChanged.connect(
-            lambda i: self.client.set_quality(QUALITY_PRESETS[i]))
+        self.quality_combo.currentIndexChanged.connect(self._on_quality_changed)
         self.zoom_combo = QComboBox()
         self.zoom_combo.addItems(["适应窗口", "适应宽度", "1:1"])
         self.zoom_combo.currentIndexChanged.connect(self._on_zoom_changed)
@@ -791,6 +790,13 @@ class RemoteWindow(QWidget):
         self.canvas = img
         # 画面更新合并到下一轮事件循环：UI 忙时最多重绘一次，不堆积缩放任务。
         self._schedule_view()
+
+    def _on_quality_changed(self, index):
+        preset = QUALITY_PRESETS[index]
+        self.client.set_quality(preset)
+        # 远程窗口切档也写回配置，否则重启会回到上一次保存的档位。
+        if self.config is not None:
+            self.config.set("quality", preset)
 
     def _on_zoom_changed(self, index: int):
         self.zoom = ("fit", "width", "one")[index]
