@@ -300,6 +300,7 @@ class ClientHandler:
         self._grab_backend = ""
         self._grab_backend_error = ""
         self._frame_ready = threading.Event()
+        self._remote_input = None
         self._capture_wake = threading.Event()
         self._refresh = threading.Event()
         self.media_lost = 0
@@ -455,7 +456,7 @@ class ClientHandler:
                                   bitrate=int(self.qos.params.get("bitrate", 8_000_000)),
                                   scope_id=self.addr[3] if len(self.addr) == 4 else 0,
                                   direct=direct)
-            tx.start_control(self._on_key_request)
+            tx.start_control(self._on_key_request, self._on_udp_input)
             # 编码器在握手阶段就建好：既能把编码格式告诉主控端，也省掉首帧的选型延迟。
             fps = max(1, int(self.qos.base["fps"]))
             bitrate = int(self.qos.params["bitrate"])
@@ -506,7 +507,8 @@ class ClientHandler:
         self.media_acked_once = False
         self.media_last_send = 0.0
         self.media_progress = self.media_started
-        return {"port": tx.local_port, "key": key.hex(), "nonce": prefix.hex(),
+        return {"port": tx.local_port, "input_port": tx.local_port,
+                "key": key.hex(), "nonce": prefix.hex(),
                 "epoch": self.media_epoch, "codec": self.family,
                 "mode": MEDIA_DIRECT if direct else "aes-gcm"}
 
@@ -516,6 +518,21 @@ class ClientHandler:
             encoder.request_keyframe()
             self._refresh.set()
             self._frame_ready.set()
+
+    def _on_udp_input(self, blob):
+        """媒体线程收到明文 UDP 输入后立即注入，绕开 TCP 控制通道的排队。"""
+        remote_input = self._remote_input
+        if remote_input is None:
+            return
+        try:
+            event = wd_input.decode_event(blob)
+        except Exception:
+            return
+        if event:
+            try:
+                remote_input.apply(event)
+            except Exception:
+                pass
 
     def _reply_clipboard(self, after_copy=False, sequence=0):
         if self.clipboard_v2:
@@ -1184,6 +1201,7 @@ class ClientHandler:
 
     def _recv_loop(self):
         remote_input = wd_input.SessionInput()
+        self._remote_input = remote_input
         try:
             self._receive_control(remote_input)
         finally:
@@ -1336,6 +1354,7 @@ class ClientSession(QObject):
         self.qf = 0
         self.last_stat = time.monotonic()
         self.media = None
+        self._input_port = 0
         self.media_sock = None
         self.media_epoch = 0
         self._media_floor = -1
@@ -1391,12 +1410,19 @@ class ClientSession(QObject):
 
     def send_input(self, event: dict):
         blob = wd_input.encode_event(event)
+        if not blob or not self.alive:
+            return
+        media = self.media
+        if media is not None and self._input_port:
+            # 媒体通道已建立：键鼠走明文 UDP，绕开 TLS 和 TCP 的排队。
+            media.send_input(blob, self._input_port)
+            return
         sender = self.sender
-        if blob and self.alive and sender is not None:
+        if sender is not None:
             action = event.get("a")
             probe = time.perf_counter_ns() if action == "up" else 0
             sender.send_input(blob, reset=action == "reset", probe=probe)
-        elif blob:
+        else:
             self._send("INPUT2", blob, priority=True)
 
     def request_clipboard(self, after_copy=False) -> bool:
@@ -1550,6 +1576,7 @@ class ClientSession(QObject):
             key = bytes.fromhex(str(info.get("key", "")))
             nonce = bytes.fromhex(str(info.get("nonce", "")))
             port = int(info.get("port", 0))
+            input_port = int(info.get("input_port", port) or port)
             epoch = int(info.get("epoch", 1))
             direct = info.get("mode") == MEDIA_DIRECT
             if direct and not allow_direct:
@@ -1575,12 +1602,14 @@ class ClientSession(QObject):
             self.log.emit(f"视频通道未启用，使用图块：{exc}")
             return
         self.media = rx
+        self._input_port = input_port
         self.log.emit("视频通道：局域网直传（帧校验，无画面加密）" if direct
                       else "视频通道：AES-GCM 加密")
         self.codec_name = str(info.get("codec", "h264"))
         self.mode = "H.265" if self.codec_name == "hevc" else "H.264"
 
     def _stop_media(self):
+        self._input_port = 0
         rx, self.media = self.media, None
         if rx:
             rx.stop()

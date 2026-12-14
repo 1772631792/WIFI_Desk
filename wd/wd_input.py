@@ -1,6 +1,7 @@
 """Windows SendInput 注入；仅在远程窗口获得焦点时调用。"""
 import ctypes
 import struct
+import threading
 from ctypes import wintypes
 
 LONG = ctypes.c_long
@@ -136,36 +137,40 @@ class SessionInput:
     def __init__(self):
         self.keys = set()
         self.buttons = set()
+        # UDP 输入线程和 TCP 控制线程会并发注入，集合与释放需要锁。
+        self._lock = threading.RLock()
 
     def apply(self, event):
-        action = event.get("a")
-        if action == "reset":
-            self.release()
-            return False
-        if action == "move":
-            return bool(mouse_move(float(event.get("nx", 0)), float(event.get("ny", 0)),
-                                   dragging=bool(self.buttons)))
-        if not inject(event):
-            return False
-        if action == "key":
-            identity = (int(event["vk"]), bool(event.get("ext", False)))
-            if event.get("down", True):
-                self.keys.add(identity)
-            else:
-                self.keys.discard(identity)
-        elif action == "down":
-            self.buttons.add(event["button"])
-        elif action == "up":
-            self.buttons.discard(event["button"])
-        return True
+        with self._lock:
+            action = event.get("a")
+            if action == "reset":
+                self.release()
+                return False
+            if action == "move":
+                return bool(mouse_move(float(event.get("nx", 0)), float(event.get("ny", 0)),
+                                       dragging=bool(self.buttons)))
+            if not inject(event):
+                return False
+            if action == "key":
+                identity = (int(event["vk"]), bool(event.get("ext", False)))
+                if event.get("down", True):
+                    self.keys.add(identity)
+                else:
+                    self.keys.discard(identity)
+            elif action == "down":
+                self.buttons.add(event["button"])
+            elif action == "up":
+                self.buttons.discard(event["button"])
+            return True
 
     def release(self):
-        for vk, extended in self.keys:
-            key(vk, False, extended)
-        for button in self.buttons:
-            mouse_button(button, False)
-        self.keys.clear()
-        self.buttons.clear()
+        with self._lock:
+            for vk, extended in self.keys:
+                key(vk, False, extended)
+            for button in self.buttons:
+                mouse_button(button, False)
+            self.keys.clear()
+            self.buttons.clear()
 
 
 def qt_key_to_vk(key: int, text: str = "") -> int:

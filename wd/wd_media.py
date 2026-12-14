@@ -28,6 +28,7 @@ REPLAY_WINDOW = 16384
 FLAG_KEY = 0x01
 FLAG_RAW = 0x02
 FLAG_CURSOR = 0x04   # 画面里是否已经画了远端指针
+FLAG_TILES = 0x08    # 图块帧（复用媒体通道，不走视频解码）
 
 # 关键帧请求走同一条 UDP 通道，单独用一套 nonce 前缀和序号，
 # 避免与视频分片复用 (前缀, 序号) 造成 GCM nonce 重用。
@@ -38,6 +39,7 @@ KEY_REQUEST_INTERVAL = 0.5
 # 丢片重传（NACK）：接收端发现序号缺口就按序号点名要，发送端从最近的包缓存里重发。
 # 靠它把"丢一片 → 整帧丢弃 → 等关键帧（最坏 1 秒花屏）"压到一次 RTT。
 NACK_MAGIC = b"WNK1"
+INPUT_MAGIC = b"WDI3"   # 明文 UDP 键鼠事件（复用媒体 socket 反向发送）
 NACK_HEADER = struct.Struct(">4sIBQ")   # magic, epoch, count, counter
 NACK_INTERVAL = 0.008       # 收端两次扫描的最小间隔
 NACK_RETRY = 0.015          # 同一分片最多每 15ms 请求一次
@@ -102,11 +104,14 @@ class MediaTx:
         self._control_running = False
         self._control_thread = None
         self._on_key_request = None
+        self._on_input = None
+        self._input_seq = 0
         self._last_request_at = 0.0
 
-    def start_control(self, on_key_request):
-        """在媒体 socket 上监听对端的关键帧请求。"""
+    def start_control(self, on_key_request, on_input=None):
+        """在媒体 socket 上监听对端的关键帧请求和明文 UDP 输入。"""
         self._on_key_request = on_key_request
+        self._on_input = on_input
         self._control_running = True
         self._control_thread = threading.Thread(
             target=self._control_loop, daemon=True, name="wd-media-control")
@@ -130,6 +135,9 @@ class MediaTx:
                 continue
 
     def _handle_request(self, data: bytes, addr):
+        if len(data) >= 4 and data[:4] == INPUT_MAGIC:
+            self._handle_input(data, addr)
+            return
         if len(data) >= 4 and data[:4] == NACK_MAGIC:
             self._handle_nack(data, addr)
             return
@@ -157,6 +165,19 @@ class MediaTx:
         self.key_requests += 1
         if self._on_key_request:
             self._on_key_request()
+
+    def _handle_input(self, data: bytes, addr):
+        if len(data) < 8 or addr[0] != self.peer[0]:
+            return
+        seq = struct.unpack(">I", data[4:8])[0]
+        if seq <= self._input_seq:
+            return
+        self._input_seq = seq
+        if self._on_input is not None:
+            try:
+                self._on_input(data[8:])
+            except Exception:
+                pass
 
     def _handle_nack(self, data: bytes, addr):
         size = NACK_HEADER.size
@@ -274,6 +295,7 @@ class MediaRx:
         self.request_prefix = _flip_prefix(self.nonce_prefix)
         self.nack_prefix = _nack_prefix(self.nonce_prefix)
         self._request_seq = 0
+        self._input_seq = 0
         self._nack_counter = 0
         self._nack_at = 0.0
         self._nacked = {}
@@ -419,6 +441,19 @@ class MediaRx:
             self.sock.sendto(packet, self.peer)
         except OSError:
             pass
+
+    def send_input(self, payload: bytes, port: int):
+        """用媒体 socket 向被控端媒体端口发明文输入；双发降低 UDP 丢包影响。"""
+        if not self.peer:
+            return
+        self._input_seq = (self._input_seq + 1) & 0xFFFFFFFF
+        packet = INPUT_MAGIC + struct.pack(">I", self._input_seq) + payload
+        target = (self.peer[0], int(port))
+        for _ in range(2):
+            try:
+                self.sock.sendto(packet, target)
+            except OSError:
+                break
 
     def request_keyframe(self):
         """P2P/NAT 场景下先发一包，打开本端 UDP 映射并请求首帧。"""
