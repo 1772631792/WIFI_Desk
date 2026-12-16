@@ -64,6 +64,7 @@
 | 复制粘贴 | 和本机一样 Ctrl+C / Ctrl+V；Ctrl+C 会顺带把远端剪贴板取回来 |
 | 看实时数据 | 点「状态」看 FPS / RTT / 码率 / 编解码耗时 |
 | 卡住或按键异常 | `Ctrl+Alt+Shift+Q` 释放键盘；或点「释放键鼠」 |
+| 打开 PixPin 后鼠标和 Esc 都失效 | 若被控端的 PixPin 以管理员身份运行，而 WiFiDesk 以普通权限运行，请在 PixPin「设置 → 系统」取消「以管理员身份运行」，彻底退出后以普通权限重新启动 PixPin。 |
 
 **5. 键盘是"全量接管"的**：窗口激活时，Win、Alt+Tab、Ctrl+Shift+Esc、Alt+F4 都会发到远端（远端行为与本机按这些键一致）。只有 `Ctrl+Alt+Del` 因为系统独占发不过去。
 
@@ -307,10 +308,12 @@ MediaRx._run()                                        # 线程 wd-media-rx
 RemoteView.mouseMoveEvent → RemoteWindow.mouse_move()
 ├─ native_pos() 归一化到 0..1（按画布尺寸，与编码分辨率无关）
 └─ ClientSession.send_input({"a":"move","nx","ny"})
-   └─ wd_input.encode_event() → _send("INPUT2", 5B)
-      └─ [网络] ClientHandler._recv_loop → decode_event() → wd_input.inject()
+   └─ wd_input.encode_event() → UDP 或 TCP INPUT2
+      └─ [被控端] decode_event() → InputWorker.submit() → SessionInput.apply()
          └─ SendInput(ABSOLUTE|MOVE / BUTTON / WHEEL / KEY)
 ```
+
+每个会话由独立线程按顺序执行键鼠输入。被控端在近期收到输入或正在提示权限差异时，随心跳检查前台程序是否以管理员身份运行。若只有前台程序已提升权限，主控端会显示提示。查询失败时不提示，心跳中只传递是否需要提示。
 
 键盘：窗口模式用 Qt 按键事件，全屏用低级键盘钩子。失焦或最小化时丢弃待发输入，并用 `{"a":"reset"}` 释放当前会话按住的键鼠。
 

@@ -538,7 +538,6 @@ class RemoteWindow(QWidget):
         self._down_vks = set()
         self._down_buttons = set()
         self._input_sent = False
-        self._esc_sent = 0
         self._view_only = False
         self._key_queue = collections.deque()
         self._key_lock = threading.Lock()
@@ -585,7 +584,7 @@ class RemoteWindow(QWidget):
         self.zoom_combo.setCurrentIndex({"fit": 0, "width": 1, "one": 2}.get(self.zoom, 0))
         self.client.frame_ready.connect(self.set_frame)
         self.client.stats.connect(self.on_stats)
-        self.client.diagnostics.connect(self.on_diagnostics)
+        self.client.permission_warning.connect(self._show_permission_warning)
         self.client.file_progress.connect(self.on_file_progress)
         self.client.cursor_visible.connect(self.on_cursor_visible)
         self.client.cursor_moved.connect(self.on_cursor_moved)
@@ -749,22 +748,22 @@ class RemoteWindow(QWidget):
         overlay_layout.addWidget(self.reconnect_now, 0, Qt.AlignCenter)
         self.status_overlay.hide()
 
+        self.permission_tip = QLabel(
+            "被控端前台程序以管理员身份运行，键鼠可能无法控制。请用普通权限重新打开该程序。", self)
+        self.permission_tip.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.permission_tip.setStyleSheet(
+            "background: #422e12; color: #ffdf9e; border-radius: 6px; padding: 8px 12px;")
+        self.permission_tip.adjustSize()
+        self.permission_tip.hide()
+
         self.stats_panel = QFrame()
         self.stats_panel.setObjectName("card")
+        self.stats_panel.setFixedHeight(64)
         self.stats_panel.hide()
-        box = QVBoxLayout(self.stats_panel)
+        box = QHBoxLayout(self.stats_panel)
         self.stat_text = QLabel("FPS 0 · RTT 0 ms · 0 kbps")
         self.stat_text.setObjectName("mono")
-        self.stat_text.setWordWrap(True)
         box.addWidget(self.stat_text)
-        self.diag_text = QLabel("等待被控端诊断数据，请确认两端都使用诊断版")
-        self.diag_text.setTextFormat(Qt.PlainText)
-        self.diag_text.setWordWrap(True)
-        box.addWidget(self.diag_text)
-        self.diag_timeout = QTimer(self)
-        self.diag_timeout.setSingleShot(True)
-        self.diag_timeout.timeout.connect(
-            lambda: self.diag_text.setText("诊断心跳已中断，以下为最后一次采样\n" + self.diag_text.text()))
         root.addWidget(self.stats_panel)
 
     def eventFilter(self, obj, event):
@@ -787,7 +786,19 @@ class RemoteWindow(QWidget):
         self._place_overlay()
         self._schedule_view()
 
+    def _show_permission_warning(self, elevated):
+        if self.sender() not in (None, self.client, self.input_btn, self.mini_input_btn):
+            return
+        self.permission_tip.setVisible(bool(elevated and not self._view_only))
+        if self.permission_tip.isVisible():
+            self.permission_tip.raise_()
+            self._place_overlay()
+
     def _place_overlay(self):
+        if self.permission_tip.isVisible():
+            rect = self.scroll.geometry()
+            self.permission_tip.move(rect.x() + (rect.width() - self.permission_tip.width()) // 2,
+                                     rect.bottom() - self.permission_tip.height() - 14)
         if self.status_overlay.isVisible():
             rect = self.scroll.geometry()
             width = min(420, max(240, rect.width() - 48))
@@ -1052,6 +1063,7 @@ class RemoteWindow(QWidget):
 
     def _toggle_view_only(self):
         self._view_only = not self._view_only
+        self._show_permission_warning(self.client.elevated_target)
         label = "恢复控制" if self._view_only else "只看"
         self.input_btn.setText(label)
         self.mini_input_btn.setText(label)
@@ -1093,8 +1105,6 @@ class RemoteWindow(QWidget):
             QMessageBox.warning(self, "截图", "截图保存失败，请检查目标位置是否可写。")
 
     def _send_input(self, event):
-        if event.get("a") == "key" and event.get("vk") == 0x1B and event.get("down"):
-            self._esc_sent += 1
         self._input_sent = True
         self.client.send_input(event)
 
@@ -1245,34 +1255,6 @@ class RemoteWindow(QWidget):
         if self._accepts_input():
             self.view.setFocus()
 
-    def on_diagnostics(self, data):
-        try:
-            ok, failed = int(data["ok"]), int(data["failed"])
-            total = ok + failed
-            rate = f"{ok / total:.1%}" if total else "—"
-            pos = data["cursor"]
-            xy = f"({int(pos[0])}, {int(pos[1])})" if pos else "—"
-            target = data.get("target")
-            goal = f"({int(target[0])}, {int(target[1])})" if target else "—"
-            def ms(key):
-                return f"{data[key]} ms" if data[key] is not None else "—"
-            self.diag_text.setText(
-                f'{data["backend"]}  采集 {data["fps"]} FPS    距抓屏返回 {ms("capture")}    '
-                f'距新帧 {ms("frame")}    远端鼠标 {xy}（{ms("cursor_age")} 前）\n'
-                f'目标 {goal}    本秒移动请求 {data.get("moves", "—")}    '
-                f'直接定位成功/尝试 {data.get("direct", "—")}/{data.get("attempts", "—")}    '
-                f'错误码 {data.get("direct_error") if data.get("direct_error") is not None else "—"}    '
-                f'鼠标位置变化 {data.get("changed", "—")} 次    '
-                f'GDI 最近比对 {data.get("probe") or "—"}\n'
-                f'注入成功 {ok}/{total}（{rate}）    失败 {failed}    本秒最长 {ms("peak")}    '
-                f'执行中 {ms("busy")}    排队 {data["queued"]}    溢出 {data["overflow"]}\n'
-                f'键盘焦点 {"画面" if self._accepts_keyboard() else "未捕获"}    '
-                f'Esc 按下累计    本机发送 {self._esc_sent}    远端收到 {data.get("esc_rx", "—")}    '
-                f'系统注入成功 {data.get("esc_ok", "—")}')
-        except (TypeError, ValueError, IndexError, KeyError, OverflowError):
-            return
-        self.diag_timeout.start(3500)
-
     def on_stats(self, data: dict):
         qos_pct = int(float(data.get("qos", 1.0)) * 100)
         qf = int(data.get("qf", 0) or 0)
@@ -1323,6 +1305,7 @@ class RemoteWindow(QWidget):
     def _on_disconnected(self, reason):
         if self.sender() is not self.client or not self.isVisible() or self.client.manual:
             return
+        self.permission_tip.hide()
         self._suspend_input()
         self._reconnect_inflight = False
         delay_ms = min(2000 * (2 ** min(self.reconnect_attempts, 4)), 30000)
@@ -1340,7 +1323,7 @@ class RemoteWindow(QWidget):
         old = self.client
         for signal, slot in (
             (old.frame_ready, self.set_frame), (old.stats, self.on_stats),
-            (old.diagnostics, self.on_diagnostics),
+            (old.permission_warning, self._show_permission_warning),
             (old.connected, self._on_reconnected), (old.disconnected, self._on_disconnected),
             (old.file_progress, self.on_file_progress), (old.cursor_visible, self.on_cursor_visible),
             (old.cursor_moved, self.on_cursor_moved),
@@ -1353,10 +1336,8 @@ class RemoteWindow(QWidget):
         self.client = client
         client.frame_ready.connect(self.set_frame)
         client.stats.connect(self.on_stats)
-        self.diag_timeout.stop()
-        self._esc_sent = 0
-        self.diag_text.setText("等待被控端诊断数据，请确认两端都使用诊断版")
-        client.diagnostics.connect(self.on_diagnostics)
+        self.permission_tip.hide()
+        client.permission_warning.connect(self._show_permission_warning)
         client.connected.connect(self._on_reconnected)
         client.disconnected.connect(self._on_disconnected)
         client.file_progress.connect(self.on_file_progress)

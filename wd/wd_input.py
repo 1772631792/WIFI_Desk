@@ -2,7 +2,6 @@
 import ctypes
 import struct
 import threading
-import time
 from ctypes import wintypes
 
 LONG = ctypes.c_long
@@ -50,7 +49,7 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", DWORD), ("u", _INPUTUNION)]
 
 
-_user32 = ctypes.WinDLL("user32", use_last_error=True) if hasattr(ctypes, "WinDLL") else None
+_user32 = ctypes.windll.user32 if hasattr(ctypes, "windll") else None
 if _user32:
     _user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
     _user32.SendInput.restype = wintypes.UINT
@@ -77,13 +76,6 @@ def mouse_move(nx: float, ny: float, dragging: bool = False):
     if dragging:
         i.mi.dwFlags |= MOUSEEVENTF_MOVE_NOCOALESCE
     return _send(i)
-
-
-def _position_cursor(x, y):
-    if not _user32:
-        return False
-    ctypes.set_last_error(0)
-    return bool(_user32.SetCursorPos(x, y))
 
 
 def mouse_button(button: str, down: bool):
@@ -152,42 +144,6 @@ class SessionInput:
         self.keys = set()
         self.buttons = set()
         self._lock = threading.RLock()
-        self.cursor_sample = None
-        self.target = None
-        self._stuck = None
-        self._direct_until = 0.0
-        self.direct_count = 0
-        self.direct_attempts = 0
-        self.direct_error = None
-
-    def _move(self, nx, ny):
-        # 用上一条指令和独立采样的实际位置判断，避免紧跟 SendInput 读到旧坐标。
-        now = time.monotonic()
-        width, height = screen_size()
-        target = (min(width - 1, max(0, int(nx * width))),
-                  min(height - 1, max(0, int(ny * height))))
-        previous, self.target = self.target, target
-        sample = self.cursor_sample
-        if sample and previous and now - sample[1] < 0.1:
-            pos, sampled = sample
-            if max(abs(a - b) for a, b in zip(pos, previous)) <= 2:
-                self._stuck = None
-            elif not self._stuck or self._stuck[0] != pos or sampled - self._stuck[1] > 0.5:
-                self._stuck = (pos, sampled)
-            elif sampled - self._stuck[1] >= 0.05:
-                self._direct_until = now + 2
-                self._stuck = None
-        else:
-            self._stuck = None
-        if now < self._direct_until:
-            self.direct_attempts += 1
-            if _position_cursor(*target):
-                self.direct_count += 1
-                self.direct_error = None
-                self._direct_until = now + 2
-                return True
-            self.direct_error = ctypes.get_last_error() if _user32 else 0
-        return bool(mouse_move(nx, ny, dragging=bool(self.buttons)))
 
     def apply(self, event):
         with self._lock:
@@ -196,7 +152,8 @@ class SessionInput:
                 self.release()
                 return False
             if action == "move":
-                return self._move(float(event.get("nx", 0)), float(event.get("ny", 0)))
+                return bool(mouse_move(float(event.get("nx", 0)), float(event.get("ny", 0)),
+                                       dragging=bool(self.buttons)))
             if not inject(event):
                 return False
             if action == "key":
@@ -213,8 +170,6 @@ class SessionInput:
 
     def release(self):
         with self._lock:
-            self.target = self._stuck = None
-            self._direct_until = 0.0
             for vk, extended in self.keys:
                 key(vk, False, extended)
             for button in self.buttons:

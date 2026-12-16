@@ -15,7 +15,8 @@ from PySide6.QtGui import QColor, QImage, QPainter
 
 from . import wd_clipboard, wd_config, wd_crypto, wd_input
 from .wd_discovery import is_lan_ip
-from .wd_diagnostics import InputWorker
+from .wd_input_worker import InputWorker
+from .wd_permissions import foreground_elevated
 from .wd_protocol import MEDIA_DIRECT, MessageSender, recv_msg, send_msg
 
 AUTH_WAIT_SECONDS = 60
@@ -311,9 +312,6 @@ class ClientHandler:
         self.frame_lock = threading.Lock()
         self._grab_frame = None
         self._grab_serial = 0
-        self._grab_returned = self._grab_updated = 0
-        self._cursor_sample = None
-        self._cursor_changes = 0
         self._grab_black = False
         self._grab_backend = ""
         self._grab_backend_error = ""
@@ -371,36 +369,14 @@ class ClientHandler:
                 return False
 
     def _heartbeat_loop(self):
-        previous, serial = time.monotonic(), self._grab_serial
-        moves = changes = direct = attempts = 0
+        mismatch = False
         while self.alive:
             time.sleep(HEARTBEAT_INTERVAL)
             if self.alive:
-                now = time.monotonic()
-                current = self._grab_serial
                 worker = self._remote_input
-                diag = worker.sample() if worker else {}
-                def age(stamp):
-                    return max(0, round((now - stamp) * 1000)) if stamp else None
-                cursor = self._cursor_sample
-                received, observed = diag.get("moves", 0), self._cursor_changes
-                if worker:
-                    count = worker.state.direct_count
-                    total = worker.state.direct_attempts
-                    diag.update(target=worker.state.target, direct=count - direct,
-                                attempts=total - attempts, direct_error=worker.state.direct_error)
-                    attempts = total
-                    direct = count
-                diag.update(moves=received - moves, changed=observed - changes,
-                            probe=self.capture.probe_status)
-                moves, changes = received, observed
-                diag.update(fps=round((current - serial) / (now - previous), 1),
-                            backend=self._grab_backend, capture=age(self._grab_returned),
-                            frame=age(self._grab_updated),
-                            cursor=cursor[0] if cursor else None,
-                            cursor_age=age(cursor[1]) if cursor else None)
-                previous, serial = now, current
-                self._send("PING", t=now, priority=True, diag=diag)
+                if worker and (mismatch or time.monotonic() - worker.last_input_at < 2):
+                    mismatch = foreground_elevated()
+                self._send("PING", t=time.monotonic(), priority=True, elevated_target=mismatch)
 
     def _apply_preset(self, preset: str) -> bool:
         preset = _capture().normalize_preset(preset)
@@ -1044,7 +1020,6 @@ class ClientHandler:
             if sample is not None:
                 self._grab_frame = sample
                 self._grab_serial = 1
-                self._grab_returned = self._grab_updated = time.monotonic()
                 self._grab_black = screen.black
                 self._grab_backend = screen.backend
                 self._grab_backend_error = screen.backend_error
@@ -1134,8 +1109,7 @@ class ClientHandler:
             started = time.perf_counter()
             last_capture = started
             try:
-                cur = screen.grab(input_at=self._remote_input.last_input_at)
-                self._grab_returned = time.monotonic()
+                cur = screen.grab()
             except Exception as exc:
                 try:
                     self.server.log.emit(f"采集失败：{exc}")
@@ -1151,7 +1125,6 @@ class ClientHandler:
                 self._grab_black = bool(screen.black)
                 if cur is not None:
                     self._grab_frame = cur
-                    self._grab_updated = self._grab_returned
                     self._grab_serial += 1
                     self._frame_ready.set()
             fps = self._effective_fps()
@@ -1180,10 +1153,6 @@ class ClientHandler:
                 time.sleep(0.05)
                 continue
             handle, sprite, hot, pos, visible, kind = st
-            self._cursor_sample = (pos, time.monotonic())
-            self._remote_input.state.cursor_sample = self._cursor_sample
-            if last_pos is not None and pos != last_pos:
-                self._cursor_changes += 1
             if visible and handle != last_handle:
                 png = wd_cursor.encode_png(sprite) if sprite is not None else b""
                 if self._send("CURSOR_IMG", png, priority=True, kind=kind,
@@ -1466,7 +1435,7 @@ class ClientSession(QObject):
     clipboard_content = Signal(object)
     cursor_visible = Signal(bool)
     cursor_moved = Signal()
-    diagnostics = Signal(dict)
+    permission_warning = Signal(bool)
 
     def __init__(self, config, device: dict, quality: str = "latency", parent=None,
                  resume_token: str = ""):
@@ -1491,6 +1460,7 @@ class ClientSession(QObject):
         self.frames = 0
         self.bytes_frame = 0
         self.rtt_ms = 0.0
+        self.elevated_target = False
         self.input_ack_ms = None
         self.mode = "-"
         self.last_seq = -1
@@ -2054,8 +2024,10 @@ class ClientSession(QObject):
                     self.canvas = img.convertToFormat(QImage.Format_RGB888)
             elif typ == "PING":
                 self._send("PONG", t=meta.get("t", 0), priority=True)
-                if isinstance(meta.get("diag"), dict):
-                    self.diagnostics.emit(meta["diag"])
+                elevated = meta.get("elevated_target") is True
+                if elevated != self.elevated_target:
+                    self.elevated_target = elevated
+                    self.permission_warning.emit(elevated)
             elif typ == "PONG":
                 sent = float(meta.get("t", 0))
                 if sent:
