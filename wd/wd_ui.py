@@ -1251,6 +1251,8 @@ class RemoteWindow(QWidget):
             self.diag_text.setText(
                 f'{data["backend"]}  采集 {data["fps"]} FPS    距抓屏返回 {ms("capture")}    '
                 f'距新帧 {ms("frame")}    远端鼠标 {xy}（{ms("cursor_age")} 前）\n'
+                f'本秒移动请求 {data.get("moves", "—")}    鼠标位置变化 {data.get("changed", "—")} 次    '
+                f'GDI 最近比对 {data.get("probe") or "—"}\n'
                 f'注入成功 {ok}/{total}（{rate}）    失败 {failed}    本秒最长 {ms("peak")}    '
                 f'执行中 {ms("busy")}    排队 {data["queued"]}    溢出 {data["overflow"]}')
         except (TypeError, ValueError, IndexError, KeyError, OverflowError):

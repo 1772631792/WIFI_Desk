@@ -8,6 +8,7 @@ import threading
 import time
 import zlib
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from math import isfinite
 
 import cv2
@@ -154,6 +155,12 @@ class ScreenCapture:
         self.backend_error = ""
         self._camera = None
         self._camera_retry_at = 0.0
+        self._last_dxgi = 0.0
+        self._probe_at = 0.0
+        self._gdi_active_until = 0.0
+        self._probe_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wd-gdi")
+        self._probe_job = None
+        self.probe_status = ""
         self._last = None
         self._closed = False
         self._first = True
@@ -205,7 +212,53 @@ class ScreenCapture:
         self._first = True
         self._camera_retry_at = time.monotonic() + 10.0
 
-    def grab(self) -> np.ndarray:
+    @staticmethod
+    def _read_layered():
+        return np.asarray(ImageGrab.grab(include_layered_windows=True))
+
+    def _probe_layered(self, input_at):
+        """DXGI 没有新帧时按需检查分层窗口。静止桌面不持续抓 GDI。"""
+        now = time.monotonic()
+        if self._closed or self._last is None:
+            return None
+        if self._probe_job is None:
+            if (not input_at or now - input_at > 1.0
+                    or now - self._last_dxgi < 0.25 or now < self._probe_at):
+                return None
+            try:
+                self._probe_job = self._probe_pool.submit(self._read_layered)
+            except RuntimeError:
+                return None
+            self._probe_at = now + 0.5
+            return None
+        if not self._probe_job.done():
+            return None
+        job, self._probe_job = self._probe_job, None
+        try:
+            cur = job.result()
+            if cur.shape != self._last.shape or cur.dtype != self._last.dtype:
+                self.probe_status = "尺寸不符"
+                return None
+            if self._is_black(cur):
+                self.probe_status = "黑帧"
+                return None
+            changed = cv2.norm(cur, self._last, cv2.NORM_INF) != 0
+        except Exception as exc:
+            self.probe_status = type(exc).__name__
+            return None
+        self.probe_status = "有变化" if changed else "相同"
+        if changed:
+            self._gdi_active_until = now + 0.35
+        if now < self._gdi_active_until:
+            self._probe_at = now
+        if not changed:
+            return None
+        self.backend = "GDI"
+        self.black = False
+        self._last = cur
+        return cur
+
+    def grab(self, input_at=0.0):
         """取一帧；桌面没有变化时返回 None，调用方据此跳过编码与发送。"""
         camera = self._ensure_camera()
         if camera is not None:
@@ -218,6 +271,13 @@ class ScreenCapture:
             if frame is not None:
                 cur = np.asarray(frame)
                 if cur.ndim == 3 and cur.shape[2] == 3:
+                    self._last_dxgi = time.monotonic()
+                    if self._probe_job is not None:
+                        self._probe_job.cancel()
+                        self._probe_job = None
+                    self._gdi_active_until = self._probe_at = 0.0
+                    self.backend = "DXGI"
+                    self.probe_status = ""
                     self._first = False
                     self._last = cur
                     if self.draw_cursor:
@@ -230,8 +290,8 @@ class ScreenCapture:
                     self.black = self._is_black(cur)
                     return cur
             if self._camera is not None and not self._first:
-                return None
-        cur = np.array(ImageGrab.grab())
+                return self._probe_layered(input_at)
+        cur = np.array(ImageGrab.grab(include_layered_windows=True))
         self._first = False
         if self.draw_cursor:
             try:
@@ -258,6 +318,7 @@ class ScreenCapture:
         # dxcam.create 是进程内单例；重连时旧会话若 release，会让新会话
         # 拿到已失效的相机。这里只断开引用，让下一次连接复用同一个相机。
         self._closed = True
+        self._probe_pool.shutdown(wait=False, cancel_futures=True)
         self._camera = None
         self._last = None
         self._first = True

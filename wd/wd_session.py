@@ -313,6 +313,7 @@ class ClientHandler:
         self._grab_serial = 0
         self._grab_returned = self._grab_updated = 0
         self._cursor_sample = None
+        self._cursor_changes = 0
         self._grab_black = False
         self._grab_backend = ""
         self._grab_backend_error = ""
@@ -371,6 +372,7 @@ class ClientHandler:
 
     def _heartbeat_loop(self):
         previous, serial = time.monotonic(), self._grab_serial
+        moves = changes = 0
         while self.alive:
             time.sleep(HEARTBEAT_INTERVAL)
             if self.alive:
@@ -381,6 +383,10 @@ class ClientHandler:
                 def age(stamp):
                     return max(0, round((now - stamp) * 1000)) if stamp else None
                 cursor = self._cursor_sample
+                received, observed = diag.get("moves", 0), self._cursor_changes
+                diag.update(moves=received - moves, changed=observed - changes,
+                            probe=self.capture.probe_status)
+                moves, changes = received, observed
                 diag.update(fps=round((current - serial) / (now - previous), 1),
                             backend=self._grab_backend, capture=age(self._grab_returned),
                             frame=age(self._grab_updated),
@@ -1121,7 +1127,7 @@ class ClientHandler:
             started = time.perf_counter()
             last_capture = started
             try:
-                cur = screen.grab()
+                cur = screen.grab(input_at=self._remote_input.last_input_at)
                 self._grab_returned = time.monotonic()
             except Exception as exc:
                 try:
@@ -1168,6 +1174,8 @@ class ClientHandler:
                 continue
             handle, sprite, hot, pos, visible, kind = st
             self._cursor_sample = (pos, time.monotonic())
+            if last_pos is not None and pos != last_pos:
+                self._cursor_changes += 1
             if visible and handle != last_handle:
                 png = wd_cursor.encode_png(sprite) if sprite is not None else b""
                 if self._send("CURSOR_IMG", png, priority=True, kind=kind,
