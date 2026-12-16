@@ -584,6 +584,7 @@ class RemoteWindow(QWidget):
         self.zoom_combo.setCurrentIndex({"fit": 0, "width": 1, "one": 2}.get(self.zoom, 0))
         self.client.frame_ready.connect(self.set_frame)
         self.client.stats.connect(self.on_stats)
+        self.client.diagnostics.connect(self.on_diagnostics)
         self.client.file_progress.connect(self.on_file_progress)
         self.client.cursor_visible.connect(self.on_cursor_visible)
         self.client.cursor_moved.connect(self.on_cursor_moved)
@@ -660,6 +661,7 @@ class RemoteWindow(QWidget):
         bar.addWidget(_separator())
 
         stats_btn = QPushButton("状态")
+        self.stats_btn = stats_btn
         stats_btn.setObjectName("ghost")
         stats_btn.setCheckable(True)
         stats_btn.clicked.connect(self.toggle_stats)
@@ -747,12 +749,20 @@ class RemoteWindow(QWidget):
 
         self.stats_panel = QFrame()
         self.stats_panel.setObjectName("card")
-        self.stats_panel.setFixedHeight(64)
         self.stats_panel.hide()
-        box = QHBoxLayout(self.stats_panel)
+        box = QVBoxLayout(self.stats_panel)
         self.stat_text = QLabel("FPS 0 · RTT 0 ms · 0 kbps")
         self.stat_text.setObjectName("mono")
+        self.stat_text.setWordWrap(True)
         box.addWidget(self.stat_text)
+        self.diag_text = QLabel("等待被控端诊断数据，请确认两端都使用诊断版")
+        self.diag_text.setTextFormat(Qt.PlainText)
+        self.diag_text.setWordWrap(True)
+        box.addWidget(self.diag_text)
+        self.diag_timeout = QTimer(self)
+        self.diag_timeout.setSingleShot(True)
+        self.diag_timeout.timeout.connect(
+            lambda: self.diag_text.setText("诊断心跳已中断，以下为最后一次采样\n" + self.diag_text.text()))
         root.addWidget(self.stats_panel)
 
     def eventFilter(self, obj, event):
@@ -1203,6 +1213,7 @@ class RemoteWindow(QWidget):
             self.mini_bar.hide()
             self.showNormal()
             self.toolbar.show()
+            self.stats_panel.setVisible(self.stats_btn.isChecked())
             self.full_btn.setText("全屏")
             # 回到窗口模式时恢复进入全屏前的缩放方式
             self.zoom = self._prev_zoom
@@ -1227,6 +1238,24 @@ class RemoteWindow(QWidget):
 
     def toggle_stats(self, checked):
         self.stats_panel.setVisible(bool(checked))
+
+    def on_diagnostics(self, data):
+        try:
+            ok, failed = int(data["ok"]), int(data["failed"])
+            total = ok + failed
+            rate = f"{ok / total:.1%}" if total else "—"
+            pos = data["cursor"]
+            xy = f"({int(pos[0])}, {int(pos[1])})" if pos else "—"
+            def ms(key):
+                return f"{data[key]} ms" if data[key] is not None else "—"
+            self.diag_text.setText(
+                f'{data["backend"]}  采集 {data["fps"]} FPS    距抓屏返回 {ms("capture")}    '
+                f'距新帧 {ms("frame")}    远端鼠标 {xy}（{ms("cursor_age")} 前）\n'
+                f'注入成功 {ok}/{total}（{rate}）    失败 {failed}    本秒最长 {ms("peak")}    '
+                f'执行中 {ms("busy")}    排队 {data["queued"]}    溢出 {data["overflow"]}')
+        except (TypeError, ValueError, IndexError, KeyError, OverflowError):
+            return
+        self.diag_timeout.start(3500)
 
     def on_stats(self, data: dict):
         qos_pct = int(float(data.get("qos", 1.0)) * 100)
@@ -1295,6 +1324,7 @@ class RemoteWindow(QWidget):
         old = self.client
         for signal, slot in (
             (old.frame_ready, self.set_frame), (old.stats, self.on_stats),
+            (old.diagnostics, self.on_diagnostics),
             (old.connected, self._on_reconnected), (old.disconnected, self._on_disconnected),
             (old.file_progress, self.on_file_progress), (old.cursor_visible, self.on_cursor_visible),
             (old.cursor_moved, self.on_cursor_moved),
@@ -1307,6 +1337,9 @@ class RemoteWindow(QWidget):
         self.client = client
         client.frame_ready.connect(self.set_frame)
         client.stats.connect(self.on_stats)
+        self.diag_timeout.stop()
+        self.diag_text.setText("等待被控端诊断数据，请确认两端都使用诊断版")
+        client.diagnostics.connect(self.on_diagnostics)
         client.connected.connect(self._on_reconnected)
         client.disconnected.connect(self._on_disconnected)
         client.file_progress.connect(self.on_file_progress)

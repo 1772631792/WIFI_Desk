@@ -15,6 +15,7 @@ from PySide6.QtGui import QColor, QImage, QPainter
 
 from . import wd_clipboard, wd_config, wd_crypto, wd_input
 from .wd_discovery import is_lan_ip
+from .wd_diagnostics import InputWorker
 from .wd_protocol import MEDIA_DIRECT, MessageSender, recv_msg, send_msg
 
 AUTH_WAIT_SECONDS = 60
@@ -310,6 +311,8 @@ class ClientHandler:
         self.frame_lock = threading.Lock()
         self._grab_frame = None
         self._grab_serial = 0
+        self._grab_returned = self._grab_updated = 0
+        self._cursor_sample = None
         self._grab_black = False
         self._grab_backend = ""
         self._grab_backend_error = ""
@@ -367,10 +370,24 @@ class ClientHandler:
                 return False
 
     def _heartbeat_loop(self):
+        previous, serial = time.monotonic(), self._grab_serial
         while self.alive:
             time.sleep(HEARTBEAT_INTERVAL)
             if self.alive:
-                self._send("PING", t=time.monotonic(), priority=True)
+                now = time.monotonic()
+                current = self._grab_serial
+                worker = self._remote_input
+                diag = worker.sample() if worker else {}
+                def age(stamp):
+                    return max(0, round((now - stamp) * 1000)) if stamp else None
+                cursor = self._cursor_sample
+                diag.update(fps=round((current - serial) / (now - previous), 1),
+                            backend=self._grab_backend, capture=age(self._grab_returned),
+                            frame=age(self._grab_updated),
+                            cursor=cursor[0] if cursor else None,
+                            cursor_age=age(cursor[1]) if cursor else None)
+                previous, serial = now, current
+                self._send("PING", t=now, priority=True, diag=diag)
 
     def _apply_preset(self, preset: str) -> bool:
         preset = _capture().normalize_preset(preset)
@@ -550,7 +567,7 @@ class ClientHandler:
             return
         if event:
             try:
-                remote_input.apply(event)
+                remote_input.submit(event)
             except Exception:
                 pass
 
@@ -1014,10 +1031,13 @@ class ClientHandler:
             if sample is not None:
                 self._grab_frame = sample
                 self._grab_serial = 1
+                self._grab_returned = self._grab_updated = time.monotonic()
                 self._grab_black = screen.black
                 self._grab_backend = screen.backend
                 self._grab_backend_error = screen.backend_error
             self.resume_token = self.server.issue_resume(client_id, actual)
+            self._remote_input = InputWorker()
+            self._remote_input.thread.start()
             self.sender = MessageSender(self.sock, on_error=self._on_send_error)
             self.sender.start()
             media = {}
@@ -1052,6 +1072,8 @@ class ClientHandler:
                 pass
         finally:
             self.alive = False
+            if self._remote_input:
+                self._remote_input.close()
             if self.sender:
                 self.sender.stop()
             for upload_id in list(self._uploads):
@@ -1100,6 +1122,7 @@ class ClientHandler:
             last_capture = started
             try:
                 cur = screen.grab()
+                self._grab_returned = time.monotonic()
             except Exception as exc:
                 try:
                     self.server.log.emit(f"采集失败：{exc}")
@@ -1115,6 +1138,7 @@ class ClientHandler:
                 self._grab_black = bool(screen.black)
                 if cur is not None:
                     self._grab_frame = cur
+                    self._grab_updated = self._grab_returned
                     self._grab_serial += 1
                     self._frame_ready.set()
             fps = self._effective_fps()
@@ -1143,6 +1167,7 @@ class ClientHandler:
                 time.sleep(0.05)
                 continue
             handle, sprite, hot, pos, visible, kind = st
+            self._cursor_sample = (pos, time.monotonic())
             if visible and handle != last_handle:
                 png = wd_cursor.encode_png(sprite) if sprite is not None else b""
                 if self._send("CURSOR_IMG", png, priority=True, kind=kind,
@@ -1304,12 +1329,11 @@ class ClientHandler:
                 pass
 
     def _recv_loop(self):
-        remote_input = wd_input.SessionInput()
-        self._remote_input = remote_input
+        remote_input = self._remote_input
         try:
             self._receive_control(remote_input)
         finally:
-            remote_input.release()
+            remote_input.close()
             self.alive = False
 
     def _receive_control(self, remote_input):
@@ -1328,9 +1352,9 @@ class ClientHandler:
                     if event:
                         if (self.clipboard_v2 and event.get("a") == "key" and event.get("down")
                                 and event.get("vk") in (0x43, 0x58)
-                                and any(vk in (0x11, 0xA2, 0xA3) for vk, _ in remote_input.keys)):
+                                and any(vk in (0x11, 0xA2, 0xA3) for vk, _ in remote_input.state.keys.copy())):
                             self._copy_sequence = wd_clipboard.sequence_number()
-                        if remote_input.apply(event):
+                        if remote_input.submit(event, wait=True):
                             self._on_input_applied(event, meta)
                         elif event.get("a") in ("down", "up", "key"):
                             now = time.monotonic()
@@ -1426,6 +1450,7 @@ class ClientSession(QObject):
     clipboard_content = Signal(object)
     cursor_visible = Signal(bool)
     cursor_moved = Signal()
+    diagnostics = Signal(dict)
 
     def __init__(self, config, device: dict, quality: str = "latency", parent=None,
                  resume_token: str = ""):
@@ -2013,6 +2038,8 @@ class ClientSession(QObject):
                     self.canvas = img.convertToFormat(QImage.Format_RGB888)
             elif typ == "PING":
                 self._send("PONG", t=meta.get("t", 0), priority=True)
+                if isinstance(meta.get("diag"), dict):
+                    self.diagnostics.emit(meta["diag"])
             elif typ == "PONG":
                 sent = float(meta.get("t", 0))
                 if sent:
