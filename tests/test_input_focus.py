@@ -15,6 +15,48 @@ from wd.wd_ui import RemoteWindow
 
 
 class InputFocusTests(unittest.TestCase):
+    @patch("wd.wd_input.screen_size", return_value=(1920, 1200))
+    @patch("wd.wd_input.mouse_move", return_value=1)
+    @patch("wd.wd_input._position_cursor", return_value=True)
+    @patch("wd.wd_input.time.monotonic")
+    def test_stuck_cursor_uses_direct_position_then_recovers(self, clock, direct, move, size):
+        state = wd_input.SessionInput()
+        def send(t, x, pos=(1588, 161)):
+            clock.return_value = t
+            state.cursor_sample = (pos, t)
+            self.assertTrue(state.apply({"a": "move", "nx": x, "ny": .5}))
+
+        send(1, .2)
+        send(1.02, .3)
+        send(1.04, .4)
+        direct.assert_not_called()
+        send(1.09, .5)
+        direct.assert_called_once_with(960, 600)
+        send(1.1, 1, (960, 600))
+        direct.assert_called_with(1919, 600)
+        self.assertEqual(state.direct_count, 2)
+        direct.return_value = False
+        send(1.2, .8)
+        move.assert_called_with(.8, .5, dragging=False)
+        send(4, .1)
+        self.assertEqual(direct.call_count, 3)
+        state.release()
+        self.assertIsNone(state.target)
+
+    @patch("wd.wd_input.screen_size", return_value=(1000, 1000))
+    @patch("wd.wd_input.mouse_move", return_value=1)
+    @patch("wd.wd_input._position_cursor")
+    @patch("wd.wd_input.time.monotonic")
+    def test_tracking_cursor_does_not_switch_during_drag(self, clock, direct, move, size):
+        state = wd_input.SessionInput()
+        state.buttons.add("left")
+        for i in range(20):
+            clock.return_value = 10 + i * .03
+            state.cursor_sample = ((i * 10, 500), clock.return_value)
+            state.apply({"a": "move", "nx": (i + 1) / 100, "ny": .5})
+        direct.assert_not_called()
+        move.assert_called_with(.2, .5, dragging=True)
+
     def test_drag_uses_uncoalesced_windows_movements_until_release(self):
         state = wd_input.SessionInput()
         with patch.object(wd_input, "_send", return_value=1) as send:

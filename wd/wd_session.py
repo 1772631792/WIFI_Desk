@@ -372,7 +372,7 @@ class ClientHandler:
 
     def _heartbeat_loop(self):
         previous, serial = time.monotonic(), self._grab_serial
-        moves = changes = 0
+        moves = changes = direct = 0
         while self.alive:
             time.sleep(HEARTBEAT_INTERVAL)
             if self.alive:
@@ -384,6 +384,10 @@ class ClientHandler:
                     return max(0, round((now - stamp) * 1000)) if stamp else None
                 cursor = self._cursor_sample
                 received, observed = diag.get("moves", 0), self._cursor_changes
+                if worker:
+                    count = worker.state.direct_count
+                    diag.update(target=worker.state.target, direct=count - direct)
+                    direct = count
                 diag.update(moves=received - moves, changed=observed - changes,
                             probe=self.capture.probe_status)
                 moves, changes = received, observed
@@ -1174,6 +1178,7 @@ class ClientHandler:
                 continue
             handle, sprite, hot, pos, visible, kind = st
             self._cursor_sample = (pos, time.monotonic())
+            self._remote_input.state.cursor_sample = self._cursor_sample
             if last_pos is not None and pos != last_pos:
                 self._cursor_changes += 1
             if visible and handle != last_handle:

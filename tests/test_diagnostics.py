@@ -18,6 +18,8 @@ class DiagnosticTests(unittest.TestCase):
     def setUp(self):
         self.worker = InputWorker()
         self.worker.state = Mock()
+        self.worker.state.direct_count = 0
+        self.worker.state.target = None
         self.worker.thread.start()
         self.handler = ClientHandler(SimpleNamespace(config={}), None, ("127.0.0.1", 0))
         self.handler._remote_input = self.worker

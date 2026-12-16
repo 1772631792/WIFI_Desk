@@ -1246,12 +1246,15 @@ class RemoteWindow(QWidget):
             rate = f"{ok / total:.1%}" if total else "—"
             pos = data["cursor"]
             xy = f"({int(pos[0])}, {int(pos[1])})" if pos else "—"
+            target = data.get("target")
+            goal = f"({int(target[0])}, {int(target[1])})" if target else "—"
             def ms(key):
                 return f"{data[key]} ms" if data[key] is not None else "—"
             self.diag_text.setText(
                 f'{data["backend"]}  采集 {data["fps"]} FPS    距抓屏返回 {ms("capture")}    '
                 f'距新帧 {ms("frame")}    远端鼠标 {xy}（{ms("cursor_age")} 前）\n'
-                f'本秒移动请求 {data.get("moves", "—")}    鼠标位置变化 {data.get("changed", "—")} 次    '
+                f'目标 {goal}    本秒移动请求 {data.get("moves", "—")}    直接定位 {data.get("direct", "—")} 次    '
+                f'鼠标位置变化 {data.get("changed", "—")} 次    '
                 f'GDI 最近比对 {data.get("probe") or "—"}\n'
                 f'注入成功 {ok}/{total}（{rate}）    失败 {failed}    本秒最长 {ms("peak")}    '
                 f'执行中 {ms("busy")}    排队 {data["queued"]}    溢出 {data["overflow"]}')

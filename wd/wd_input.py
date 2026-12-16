@@ -2,6 +2,7 @@
 import ctypes
 import struct
 import threading
+import time
 from ctypes import wintypes
 
 LONG = ctypes.c_long
@@ -77,6 +78,10 @@ def mouse_move(nx: float, ny: float, dragging: bool = False):
     return _send(i)
 
 
+def _position_cursor(x, y):
+    return bool(_user32 and _user32.SetCursorPos(x, y))
+
+
 def mouse_button(button: str, down: bool):
     flags = {
         "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -137,8 +142,37 @@ class SessionInput:
     def __init__(self):
         self.keys = set()
         self.buttons = set()
-        # UDP 输入线程和 TCP 控制线程会并发注入，集合与释放需要锁。
         self._lock = threading.RLock()
+        self.cursor_sample = None
+        self.target = None
+        self._stuck = None
+        self._direct_until = 0.0
+        self.direct_count = 0
+
+    def _move(self, nx, ny):
+        # 用上一条指令和独立采样的实际位置判断，避免紧跟 SendInput 读到旧坐标。
+        now = time.monotonic()
+        width, height = screen_size()
+        target = (min(width - 1, max(0, int(nx * width))),
+                  min(height - 1, max(0, int(ny * height))))
+        previous, self.target = self.target, target
+        sample = self.cursor_sample
+        if sample and previous and now - sample[1] < 0.1:
+            pos, sampled = sample
+            if max(abs(a - b) for a, b in zip(pos, previous)) <= 2:
+                self._stuck = None
+            elif not self._stuck or self._stuck[0] != pos or sampled - self._stuck[1] > 0.5:
+                self._stuck = (pos, sampled, previous)
+            elif sampled - self._stuck[1] >= 0.05 and target != self._stuck[2]:
+                self._direct_until = now + 2
+                self._stuck = None
+        else:
+            self._stuck = None
+        if now < self._direct_until and _position_cursor(*target):
+            self.direct_count += 1
+            self._direct_until = now + 2
+            return True
+        return bool(mouse_move(nx, ny, dragging=bool(self.buttons)))
 
     def apply(self, event):
         with self._lock:
@@ -147,8 +181,7 @@ class SessionInput:
                 self.release()
                 return False
             if action == "move":
-                return bool(mouse_move(float(event.get("nx", 0)), float(event.get("ny", 0)),
-                                       dragging=bool(self.buttons)))
+                return self._move(float(event.get("nx", 0)), float(event.get("ny", 0)))
             if not inject(event):
                 return False
             if action == "key":
@@ -165,6 +198,8 @@ class SessionInput:
 
     def release(self):
         with self._lock:
+            self.target = self._stuck = None
+            self._direct_until = 0.0
             for vk, extended in self.keys:
                 key(vk, False, extended)
             for button in self.buttons:
