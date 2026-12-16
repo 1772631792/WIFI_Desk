@@ -19,6 +19,8 @@ class DiagnosticTests(unittest.TestCase):
         self.worker = InputWorker()
         self.worker.state = Mock()
         self.worker.state.direct_count = 0
+        self.worker.state.direct_attempts = 0
+        self.worker.state.direct_error = None
         self.worker.state.target = None
         self.worker.thread.start()
         self.handler = ClientHandler(SimpleNamespace(config={}), None, ("127.0.0.1", 0))
@@ -73,6 +75,13 @@ class DiagnosticTests(unittest.TestCase):
             self.worker.submit({"a": action}, wait=True)
         stats = self.worker.sample()
         self.assertEqual((stats["ok"], stats["failed"], stats["queued"]), (1, 2, 0))
+
+    def test_escape_counters_exclude_release_and_other_keys(self):
+        self.worker.state.apply.side_effect = [True, True, False, True]
+        for vk, down in [(27, True), (27, False), (27, True), (65, True)]:
+            self.worker.submit(dict(a="key", vk=vk, down=down), wait=True)
+        stats = self.worker.sample()
+        self.assertEqual((stats["esc_rx"], stats["esc_ok"]), (2, 1))
 
     def test_status_panel_receives_heartbeat_without_video(self):
         app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])

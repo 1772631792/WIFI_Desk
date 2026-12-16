@@ -15,6 +15,54 @@ from wd.wd_ui import RemoteWindow
 
 
 class InputFocusTests(unittest.TestCase):
+    def test_status_click_keeps_escape_forwarding(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        class TestWindow(RemoteWindow):
+            def _start_key_grab(self):
+                pass
+
+        app = QApplication.instance() or QApplication(["test", "-platform", "offscreen"])
+        client = ClientSession(None, {"id": "peer"})
+        client.connected_flag = True
+        window = TestWindow(client, {"id": "peer"}, None, {"w": 640, "h": 480})
+        try:
+            window.activateWindow()
+            app.processEvents()
+            with patch.object(client, "send_input") as sent:
+                QTest.mouseClick(window.stats_btn, Qt.LeftButton)
+                app.processEvents()
+                self.assertTrue(window.view.hasFocus())
+                QTest.keyClick(app.focusWidget(), Qt.Key_Escape)
+                self.assertEqual([call.args[0] for call in sent.call_args_list], [
+                    dict(a="key", vk=27, down=True, ext=False),
+                    dict(a="key", vk=27, down=False, ext=False)])
+                self.assertEqual(window._esc_sent, 1)
+        finally:
+            window.close()
+
+    def test_escape_uses_matching_scan_codes(self):
+        with patch.object(wd_input, "_send", return_value=1) as send:
+            wd_input.key(27, True)
+            wd_input.key(27, False)
+            keys = [call.args[0].ki for call in send.call_args_list]
+            self.assertEqual([(k.wVk, k.wScan, k.dwFlags) for k in keys], [(0, 1, 8), (0, 1, 10)])
+
+    @patch("wd.wd_input.screen_size", return_value=(1920, 1200))
+    @patch("wd.wd_input.mouse_move", return_value=1)
+    @patch("wd.wd_input._position_cursor", return_value=False)
+    @patch("wd.wd_input.time.monotonic")
+    def test_repeated_target_and_failed_direct_attempt(self, clock, direct, move, size):
+        state = wd_input.SessionInput()
+        for t in (1, 1.03, 1.09):
+            clock.return_value = t
+            state.cursor_sample = ((921, 657), t)
+            self.assertTrue(state.apply(dict(a="move", nx=1276 / 1920, ny=789 / 1200)))
+        direct.assert_called_once_with(1276, 789)
+        self.assertEqual((state.direct_count, state.direct_attempts), (0, 1))
+        self.assertEqual(move.call_count, 3)
+
     @patch("wd.wd_input.screen_size", return_value=(1920, 1200))
     @patch("wd.wd_input.mouse_move", return_value=1)
     @patch("wd.wd_input._position_cursor", return_value=True)

@@ -372,7 +372,7 @@ class ClientHandler:
 
     def _heartbeat_loop(self):
         previous, serial = time.monotonic(), self._grab_serial
-        moves = changes = direct = 0
+        moves = changes = direct = attempts = 0
         while self.alive:
             time.sleep(HEARTBEAT_INTERVAL)
             if self.alive:
@@ -386,7 +386,10 @@ class ClientHandler:
                 received, observed = diag.get("moves", 0), self._cursor_changes
                 if worker:
                     count = worker.state.direct_count
-                    diag.update(target=worker.state.target, direct=count - direct)
+                    total = worker.state.direct_attempts
+                    diag.update(target=worker.state.target, direct=count - direct,
+                                attempts=total - attempts, direct_error=worker.state.direct_error)
+                    attempts = total
                     direct = count
                 diag.update(moves=received - moves, changed=observed - changes,
                             probe=self.capture.probe_status)

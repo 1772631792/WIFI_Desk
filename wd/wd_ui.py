@@ -538,6 +538,7 @@ class RemoteWindow(QWidget):
         self._down_vks = set()
         self._down_buttons = set()
         self._input_sent = False
+        self._esc_sent = 0
         self._view_only = False
         self._key_queue = collections.deque()
         self._key_lock = threading.Lock()
@@ -662,6 +663,7 @@ class RemoteWindow(QWidget):
 
         stats_btn = QPushButton("状态")
         self.stats_btn = stats_btn
+        stats_btn.setFocusPolicy(Qt.NoFocus)
         stats_btn.setObjectName("ghost")
         stats_btn.setCheckable(True)
         stats_btn.clicked.connect(self.toggle_stats)
@@ -1091,6 +1093,8 @@ class RemoteWindow(QWidget):
             QMessageBox.warning(self, "截图", "截图保存失败，请检查目标位置是否可写。")
 
     def _send_input(self, event):
+        if event.get("a") == "key" and event.get("vk") == 0x1B and event.get("down"):
+            self._esc_sent += 1
         self._input_sent = True
         self.client.send_input(event)
 
@@ -1238,6 +1242,8 @@ class RemoteWindow(QWidget):
 
     def toggle_stats(self, checked):
         self.stats_panel.setVisible(bool(checked))
+        if self._accepts_input():
+            self.view.setFocus()
 
     def on_diagnostics(self, data):
         try:
@@ -1253,11 +1259,16 @@ class RemoteWindow(QWidget):
             self.diag_text.setText(
                 f'{data["backend"]}  采集 {data["fps"]} FPS    距抓屏返回 {ms("capture")}    '
                 f'距新帧 {ms("frame")}    远端鼠标 {xy}（{ms("cursor_age")} 前）\n'
-                f'目标 {goal}    本秒移动请求 {data.get("moves", "—")}    直接定位 {data.get("direct", "—")} 次    '
+                f'目标 {goal}    本秒移动请求 {data.get("moves", "—")}    '
+                f'直接定位成功/尝试 {data.get("direct", "—")}/{data.get("attempts", "—")}    '
+                f'错误码 {data.get("direct_error") if data.get("direct_error") is not None else "—"}    '
                 f'鼠标位置变化 {data.get("changed", "—")} 次    '
                 f'GDI 最近比对 {data.get("probe") or "—"}\n'
                 f'注入成功 {ok}/{total}（{rate}）    失败 {failed}    本秒最长 {ms("peak")}    '
-                f'执行中 {ms("busy")}    排队 {data["queued"]}    溢出 {data["overflow"]}')
+                f'执行中 {ms("busy")}    排队 {data["queued"]}    溢出 {data["overflow"]}\n'
+                f'键盘焦点 {"画面" if self._accepts_keyboard() else "未捕获"}    '
+                f'Esc 按下累计    本机发送 {self._esc_sent}    远端收到 {data.get("esc_rx", "—")}    '
+                f'系统注入成功 {data.get("esc_ok", "—")}')
         except (TypeError, ValueError, IndexError, KeyError, OverflowError):
             return
         self.diag_timeout.start(3500)
@@ -1343,6 +1354,7 @@ class RemoteWindow(QWidget):
         client.frame_ready.connect(self.set_frame)
         client.stats.connect(self.on_stats)
         self.diag_timeout.stop()
+        self._esc_sent = 0
         self.diag_text.setText("等待被控端诊断数据，请确认两端都使用诊断版")
         client.diagnostics.connect(self.on_diagnostics)
         client.connected.connect(self._on_reconnected)

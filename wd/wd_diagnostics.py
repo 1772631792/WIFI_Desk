@@ -17,6 +17,7 @@ class InputWorker:
         self._peak = 0
         self.last_input_at = 0.0
         self._moves = 0
+        self._esc_rx = self._esc_ok = 0
         self.thread = threading.Thread(target=self._run, name="wd-input", daemon=True)
 
     def submit(self, event, wait=False):
@@ -31,6 +32,8 @@ class InputWorker:
                 self.last_input_at = time.monotonic()
             if action == "move":
                 self._moves += 1
+            if action == "key" and event.get("vk") == 0x1B and event.get("down"):
+                self._esc_rx += 1
             if action == "reset" or len(self._pending) >= 256:
                 # 阻塞过久时放弃过期操作并释放按键，避免回放积压的点击。
                 self._discard()
@@ -79,6 +82,8 @@ class InputWorker:
                     if event["a"] != "reset":
                         self._ok += int(ok)
                         self._failed += int(not ok)
+                        if ok and event["a"] == "key" and event.get("vk") == 0x1B and event.get("down"):
+                            self._esc_ok += 1
                         self._peak = max(self._peak, time.monotonic() - self._started)
                     self._started = 0
                     if done:
@@ -92,5 +97,6 @@ class InputWorker:
             busy = time.monotonic() - self._started if self._started else 0
             peak, self._peak = self._peak, 0
             return dict(ok=self._ok, failed=self._failed, overflow=self._overflow, moves=self._moves,
+                        esc_rx=self._esc_rx, esc_ok=self._esc_ok,
                         queued=len(self._pending), busy=round(busy * 1000),
                         peak=round(peak * 1000, 2))

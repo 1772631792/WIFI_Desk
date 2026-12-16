@@ -24,6 +24,7 @@ MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_MOVE_NOCOALESCE = 0x2000
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_SCANCODE = 0x0008
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -49,7 +50,7 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", DWORD), ("u", _INPUTUNION)]
 
 
-_user32 = ctypes.windll.user32 if hasattr(ctypes, "windll") else None
+_user32 = ctypes.WinDLL("user32", use_last_error=True) if hasattr(ctypes, "WinDLL") else None
 if _user32:
     _user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
     _user32.SendInput.restype = wintypes.UINT
@@ -79,7 +80,10 @@ def mouse_move(nx: float, ny: float, dragging: bool = False):
 
 
 def _position_cursor(x, y):
-    return bool(_user32 and _user32.SetCursorPos(x, y))
+    if not _user32:
+        return False
+    ctypes.set_last_error(0)
+    return bool(_user32.SetCursorPos(x, y))
 
 
 def mouse_button(button: str, down: bool):
@@ -108,6 +112,11 @@ def key(vk: int, down: bool, extended: bool = False):
     i = INPUT(type=INPUT_KEYBOARD)
     i.ki.wVk = WORD(vk & 0xFF)
     flags = 0 if down else KEYEVENTF_KEYUP
+    if vk == 0x1B:
+        # Esc 按下和松开使用同一物理扫描码，供按扫描码处理快捷键的窗口识别。
+        i.ki.wVk = 0
+        i.ki.wScan = 0x01
+        flags |= KEYEVENTF_SCANCODE
     if extended:
         flags |= KEYEVENTF_EXTENDEDKEY
     i.ki.dwFlags = flags
@@ -148,6 +157,8 @@ class SessionInput:
         self._stuck = None
         self._direct_until = 0.0
         self.direct_count = 0
+        self.direct_attempts = 0
+        self.direct_error = None
 
     def _move(self, nx, ny):
         # 用上一条指令和独立采样的实际位置判断，避免紧跟 SendInput 读到旧坐标。
@@ -162,16 +173,20 @@ class SessionInput:
             if max(abs(a - b) for a, b in zip(pos, previous)) <= 2:
                 self._stuck = None
             elif not self._stuck or self._stuck[0] != pos or sampled - self._stuck[1] > 0.5:
-                self._stuck = (pos, sampled, previous)
-            elif sampled - self._stuck[1] >= 0.05 and target != self._stuck[2]:
+                self._stuck = (pos, sampled)
+            elif sampled - self._stuck[1] >= 0.05:
                 self._direct_until = now + 2
                 self._stuck = None
         else:
             self._stuck = None
-        if now < self._direct_until and _position_cursor(*target):
-            self.direct_count += 1
-            self._direct_until = now + 2
-            return True
+        if now < self._direct_until:
+            self.direct_attempts += 1
+            if _position_cursor(*target):
+                self.direct_count += 1
+                self.direct_error = None
+                self._direct_until = now + 2
+                return True
+            self.direct_error = ctypes.get_last_error() if _user32 else 0
         return bool(mouse_move(nx, ny, dragging=bool(self.buttons)))
 
     def apply(self, event):
